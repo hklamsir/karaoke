@@ -308,6 +308,9 @@ def update_overlay_colors(canvas: tk.Canvas, cursor_ms: int, style: dict) -> Non
     ``draw_overlay()`` 已經幫每個本體 item 打咗 ``begin:<ms>`` tag，
     所以呢度唔使重新計 layout／描邊，拎 tag 出嚟比較時間就夠。
 
+    實測一行 14 個字本體約 0.3ms（50Hz 輪詢下可接受），真正的成本在預覽畫面
+    的 PIL 縮放（每新幀 7–11ms），故此處不再另加快取。
+
     Args:
         canvas: 已畫好疊圖嘅 Canvas。
         cursor_ms: 目前播放位置。

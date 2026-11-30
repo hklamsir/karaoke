@@ -307,7 +307,8 @@ class PreviewPane(ttkb.Frame):
             self._last_noted_idx = -1
             self._set_status(self._status_base)
 
-    def _start_frames(self, video: Path, ffmpeg: str, duration_ms: int) -> None:
+    def _start_frames(self, video: Path, ffmpeg: str, duration_ms: int,
+                      ffprobe: str = "") -> None:
         """啟動 FrameSource；設定旗標或啟動失敗就靜靜回落 2fps 路徑。"""
         from .. import settings as ui_settings
         if not ui_settings.load().get("preview_frames", True):
@@ -317,7 +318,10 @@ class PreviewPane(ttkb.Frame):
         except ImportError as exc:                  # 缺依賴唔好令預覽整個死掉
             LOGGER.warning("FrameSource 不可用，回落縮圖：%s", exc)
             return
-        source = FrameSource(video, ffmpeg, duration_ms=duration_ms)
+        # fps 交畀 FrameSource 按原片探測：固定 30 會令 25fps 片被複製成 30fps，
+        # 狀態列因此報大數（實際內容仍然 25fps）。
+        source = FrameSource(video, ffmpeg, duration_ms=duration_ms,
+                             ffprobe=ffprobe)
         if source.start():
             self._frames = source
         else:
@@ -478,7 +482,11 @@ class PreviewPane(ttkb.Frame):
         self._thumb_progress_var.set(base + suffix)
 
     def _note_frame(self, idx: int) -> None:
-        """記低一次新幀交付，每 500ms 更新狀態列嘅實際 FPS。"""
+        """記低一次新幀交付，每 500ms 更新狀態列嘅實際 FPS。
+
+        FPS 以「視窗內首尾時間差」計算，而唔係直接數一秒內幾個 timestamp：
+        後者會把邊界上剛好 1.0s 的那一幀也數進去，30fps 的片會顯示 31fps。
+        """
         if idx == self._last_noted_idx:
             return
         self._last_noted_idx = idx
@@ -489,7 +497,12 @@ class PreviewPane(ttkb.Frame):
         if now - self._last_fps_at < 0.5:
             return
         self._last_fps_at = now
-        fps = len(self._frame_times) if len(self._frame_times) >= 2 else 0
+        times = self._frame_times
+        fps = 0
+        if len(times) >= 5:                       # 太少樣本會計出離譜數字
+            span = times[-1] - times[0]
+            if span > 0.05:
+                fps = round((len(times) - 1) / span)
         text = f"實時幀 {fps}fps" if fps else "實時幀"
         if text != self._fps_text:
             self._fps_text = text
@@ -799,7 +812,7 @@ class PreviewPane(ttkb.Frame):
         self._thumbs_task = cache
         # 大畫面改食 raw frame；duration 直接 reuse ThumbCache 已 probe 嘅值。
         if ffmpeg:
-            self._start_frames(video, ffmpeg, cache.duration_ms)
+            self._start_frames(video, ffmpeg, cache.duration_ms, ffprobe)
 
         def on_progress(done: int, total: int) -> None:
             # 換片後舊任務仍可能報進度 —— 只認目前這一條（UI-S1）

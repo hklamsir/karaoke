@@ -23,7 +23,7 @@ import pytest
 pytest.importorskip("ttkbootstrap")          # ui.pages.* 在 module level import 它
 
 import main
-from ui.pages.editor import EditorPage
+from ui.pages.editor import POLL_INTERVAL_MS, EditorPage
 from ui.pages.home import HomePage
 
 # ---------------------------------------------------------------------------
@@ -99,7 +99,9 @@ def test_poll_chain_reschedules_only_once_per_tick() -> None:
     page._ensure_polling()
     page._poll_position()        # 模擬 timer 到點
     assert len(page.scheduled) == 2
-    assert set(page.scheduled) == {30}
+    # deadline 式排程：正常情況會扣返 callback 用過嘅時間，但一定 >0 且不超過
+    # 目標間隔（首次 tick 由 now 起算，所以正好等於 POLL_INTERVAL_MS）。
+    assert all(1 <= ms <= POLL_INTERVAL_MS for ms in page.scheduled), page.scheduled
 
 
 # ---------------------------------------------------------------------------

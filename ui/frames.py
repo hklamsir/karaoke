@@ -43,6 +43,37 @@ class Frame:
     data: bytes
 
 
+def probe_frame_rate(ffprobe: str, video: Path) -> float:
+    """原片幀率（fps）；讀唔到返 ``0.0``。
+
+    用 ``r_frame_rate``（如 ``30000/1001``）而唔係 ``avg_frame_rate``：
+    前者對 CFR 片最準，VFR 片亦會給出最大幀率，取整後仍合理。
+    超出 1–240 的值視為垃圾資料（部分容器會填 ``0/0``）。
+
+    Args:
+        ffprobe: ffprobe 可執行檔路徑。
+        video: 原片路徑。
+
+    Returns:
+        幀率；無法判斷時 ``0.0``。
+    """
+    try:
+        proc = subprocess.run(
+            [ffprobe, "-v", "error", "-select_streams", "v:0",
+             "-show_entries", "stream=r_frame_rate",
+             "-of", "default=nw=1:nk=1", str(video)],
+            capture_output=True, text=True, encoding="utf-8", errors="replace",
+            timeout=10,
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0) if os.name == "nt" else 0)
+        raw = (proc.stdout or "").strip().splitlines()
+        num, _, den = raw[0].partition("/") if raw else ("", "", "")
+        den_f = float(den or 1)
+        value = float(num) / den_f if den_f else 0.0
+    except (OSError, ValueError, IndexError, subprocess.SubprocessError):
+        return 0.0
+    return value if 1.0 <= value <= 240.0 else 0.0
+
+
 def probe_output_height(ffmpeg: str, video: Path, width: int) -> int:
     """問 ffmpeg 自己 ``scale=<width>:-2`` 實際出幾高。
 
@@ -81,25 +112,32 @@ class FrameSource:
     Args:
         video: 原片路徑。
         ffmpeg: ffmpeg 可執行檔路徑。
-        fps: 目標解碼幀率（預設 30）。
+        fps: 目標解碼幀率；``None`` 且提供 ``ffprobe`` 時跟原片幀率。
+            ⚠️ 固定用 30 解碼 25fps 的片，ffmpeg 會**複製幀**補成 30fps，
+            狀態列就會報 30fps（實際內容仍是 25），所以預設改為跟原片。
         width: 輸出寬度（預設 480）。
         max_frames: ring 上限（預設 45，480×270×3 ≈ 17MB）。
         height: 輸出高度；``None`` 時用 ffmpeg 探測。測試可傳入避免外部程序。
         duration_ms: 片長；用嚟判斷長片模式。
         window_s: 長片 rolling window 長度（秒）。
         long_video: 覆寫長片判斷；``None`` = 按 ``duration_ms`` 自動判定。
+        ffprobe: ffprobe 路徑；提供時用嚟探測原片幀率（``fps=None`` 時）。
     """
 
     def __init__(self, video: Path, ffmpeg: str, *,
-                 fps: int = DEFAULT_FPS,
+                 fps: int | None = None,
                  width: int = DEFAULT_WIDTH,
                  max_frames: int = DEFAULT_MAX_FRAMES,
                  height: int | None = None,
                  duration_ms: int = 0,
                  window_s: float = DEFAULT_WINDOW_S,
-                 long_video: bool | None = None) -> None:
+                 long_video: bool | None = None,
+                 ffprobe: str = "") -> None:
         self.video = Path(video)
         self.ffmpeg = ffmpeg
+        if fps is None:
+            rate = probe_frame_rate(ffprobe, self.video) if ffprobe else 0.0
+            fps = max(1, min(60, round(rate))) if rate else DEFAULT_FPS
         self.fps = max(1, int(fps))
         self.width = max(1, int(width))
         self.height = max(2, int(height)) if height is not None else None
