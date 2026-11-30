@@ -31,6 +31,12 @@ from .. import theme
 #: ``Fontsize`` 係 PlayRes 像素。用正數會令預覽字大 4/3（用戶回報 #3）。
 _FONT_CACHE: dict[tuple[int, str, int], tkfont.Font] = {}
 
+#: M2：所有疊圖 item 都打呢個 tag，快路徑只 delete 疊圖、唔掂背景／影片。
+OVERLAY_TAG = "karaoke-overlay"
+#: M2：逐字本體（fill）item 嘅 tag；``begin:<ms>`` 用嚟即時改已唱／未唱色。
+FILL_TAG = "karaoke-fill"
+BEGIN_PREFIX = "begin:"
+
 
 def pixel_font(family: str, px: int) -> tkfont.Font:
     """取一個「像素」單位的 Tk 字型（負 size），同 libass 對齊。
@@ -158,7 +164,8 @@ def _draw_line(canvas: tk.Canvas, center_x: float, top_y: float, line: dict,
         color = (style.get("primary_color") or theme.SUB_PRIMARY) if sung \
             else (style.get("secondary_color") or theme.SUB_SECONDARY)
         _draw_outlined(canvas, x, top_y, ch, font, color, outline_color, outline,
-                       shadow, shadow_color)
+                       shadow, shadow_color,
+                       fill_tags=(FILL_TAG, f"{BEGIN_PREFIX}{begin_ms}"))
         x += cw
     return left
 
@@ -295,16 +302,89 @@ def draw_overlay(canvas: tk.Canvas, x0: float, y0: float, w: float, h: float,
                 _draw_dots(canvas, dot_x, dot_top, lit, layout, style)
 
 
+def update_overlay_colors(canvas: tk.Canvas, cursor_ms: int, style: dict) -> None:
+    """M2 快路徑：只改逐字本體嘅 fill，唔重建任何 canvas item。
+
+    ``draw_overlay()`` 已經幫每個本體 item 打咗 ``begin:<ms>`` tag，
+    所以呢度唔使重新計 layout／描邊，拎 tag 出嚟比較時間就夠。
+
+    Args:
+        canvas: 已畫好疊圖嘅 Canvas。
+        cursor_ms: 目前播放位置。
+        style: ``timings.json`` 的 style 段（只讀 primary/secondary 色）。
+    """
+    primary = style.get("primary_color") or theme.SUB_PRIMARY
+    secondary = style.get("secondary_color") or theme.SUB_SECONDARY
+    for item in canvas.find_withtag(FILL_TAG):
+        begin: int | None = None
+        for tag in canvas.gettags(item):
+            if tag.startswith(BEGIN_PREFIX):
+                try:
+                    begin = int(tag[len(BEGIN_PREFIX):])
+                except ValueError:
+                    continue
+                break
+        if begin is None:
+            continue
+        canvas.itemconfigure(item, fill=primary if cursor_ms >= begin else secondary)
+
+
+def overlay_state_key(lines: list[dict[str, Any]], style: dict,
+                      cursor_ms: int) -> tuple:
+    """M2 快路徑守衛：可見行／點亮圓點數有變就要全量重畫。
+
+    逐字變色可以只改 fill；但「邊行顯示」同「倒數圓點幾多粒」係 item 數量
+    層級嘅變化，快路徑做唔到，所以計一個便宜嘅 key 去判斷。
+
+    Args:
+        lines: ``timings.json`` 的 lines。
+        style: style 段。
+        cursor_ms: 目前播放位置。
+
+    Returns:
+        ``(可見行索引, 點亮圓點數)``；無歌詞時回空 tuple。
+    """
+    if not lines:
+        return ()
+    import main
+
+    starts = [int(ln.get("start_ms", 0)) for ln in lines]
+    ends = [int(ln.get("end_ms", 0)) for ln in lines]
+    lead_in = int(style.get("lead_in_ms", 3000))
+    windows = main.compute_display_windows(
+        starts, ends, lead_in_ms=lead_in,
+        dual_line=bool(style.get("dual_line")),
+        delay_ms=int(style.get("switch_delay_ms") or 1000))
+    visible = tuple(i for i, (a, b) in enumerate(windows) if a <= cursor_ms < b)
+    lit = 0
+    if visible and bool(style.get("countdown_dots", True)):
+        dot_times = main.compute_countdown_dots(
+            starts, windows, lead_in_ms=lead_in, ends=ends,
+            min_gap_ms=int(style.get("dot_min_gap_ms", 5000) or 0))
+        for i in visible:
+            if cursor_ms < starts[i]:
+                lit += sum(1 for t in dot_times[i]
+                           if t < starts[i] and cursor_ms >= t)
+    return (visible, lit)
+
+
 def _draw_outlined(canvas: tk.Canvas, x: float, y: float, ch: str,
                    font: tkfont.Font, color: str, outline_color: str, outline: int,
-                   shadow: float = 0.0, shadow_color: str = "") -> None:
-    """8 方向疊字模擬描邊；有陰影就先畫右下位移的陰影字（ADR-050）。"""
+                   shadow: float = 0.0, shadow_color: str = "",
+                   fill_tags: tuple[str, ...] = ()) -> None:
+    """8 方向疊字模擬描邊；有陰影就先畫右下位移的陰影字（ADR-050）。
+
+    Args:
+        fill_tags: 只加喺**本體** text item 嘅 tag；M2 快路徑靠佢改顏色。
+    """
+    base = (OVERLAY_TAG,)
     if shadow > 0 and shadow_color:
         canvas.create_text(x + shadow, y + shadow, text=ch, font=font,
-                           fill=shadow_color, anchor="nw")
+                           fill=shadow_color, anchor="nw", tags=base)
     for dx in (-outline, 0, outline):
         for dy in (-outline, 0, outline):
             if dx or dy:
                 canvas.create_text(x + dx, y + dy, text=ch, font=font,
-                                   fill=outline_color, anchor="nw")
-    canvas.create_text(x, y, text=ch, font=font, fill=color, anchor="nw")
+                                   fill=outline_color, anchor="nw", tags=base)
+    canvas.create_text(x, y, text=ch, font=font, fill=color, anchor="nw",
+                       tags=base + tuple(fill_tags))
