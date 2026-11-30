@@ -121,6 +121,11 @@ def ms_at_x(x: float, px_per_ms: float, view_start_ms: int) -> int:
     return int(view_start_ms + x / px_per_ms)
 
 
+def playhead_line_height(playing: bool, canvas_h: int) -> int:
+    """播放頭線高度：播放時刻度短線，停播回復全高（靜態，無移動成本）。"""
+    return RULER_H + 2 if playing else max(1, canvas_h - OVERVIEW_H)
+
+
 def nice_tick_interval(px_per_ms: float, canvas_w: int) -> int:
     """揀一個靚嘅刻度間隔（ms）：目標每 80px 一格。
 
@@ -152,11 +157,13 @@ class TimelineCanvas(tk.Canvas):
         self._on_seek = on_seek
         self._on_drag_done = on_drag_char
         self._rects: list[tuple] = []
+        self._rect_items: list[int] = []
+        self._shown_current_line = -1
+        self._full_line_after: str | None = None
         self._drag: dict[str, Any] | None = None
         self._redraw_pending = False
         self._peaks = None            # np.ndarray（commit 6 波形）
         self._peaks_duration_ms = 0
-
         state.add_observer(self._on_state_change)
         self.bind("<Configure>", lambda _e: self._request_redraw())
         self.bind("<Button-1>", self._on_press)
@@ -180,7 +187,14 @@ class TimelineCanvas(tk.Canvas):
             view_span = w / st.px_per_ms
             if px < 0 or px > w * 0.9:
                 st.view_start_ms = int(max(0, st.cursor_ms - view_span * 0.2))
-                st.notify("pan")
+                st.notify("pan")       # 真係翻頁先需要全量重畫
+            elif not getattr(st, "playing", False):
+                # 停播先更新兩行 fill。播放期間**完全唔郁**字塊 item：
+                # 實測 delete+重建（舊）同 itemconfigure 20 格（新）都會令
+                # Tk 延遲 repaint 成個 235-item canvas，偶發 ~320ms 卡頓，
+                # 把 25fps 拖到 14-17fps。播放頭短線照樣每 tick 郁得。
+                self._refresh_current_line_blocks()
+            return
         # 播放期間 notify("cursor") 每 30ms 一次：只移動播放頭，唔重建整個
         # 畫布（波形 polygon + 全部字塊 = 每幀幾百個 item；審查報告 UI-S10）。
         if reason == "cursor":
@@ -190,16 +204,91 @@ class TimelineCanvas(tk.Canvas):
         self._request_redraw()
 
     def _move_playhead(self) -> None:
-        """只移動播放頭（``cursor`` 專用快路徑）；出畫或未畫過就退回全量重繪。"""
+        """只移動播放頭（``cursor`` 專用快路徑）；出畫或未畫過就退回全量重繪。
+
+        ⚠️ 全高線由 y=0 到 y=h 會 invalidate 成個 284-item canvas，可見視窗
+        實測每 tick ~200ms，直接把 30fps 預覽拖到 5fps。改動**只限刻度區**
+        (RULER_H+2 px) 嘅短線 + 小三角，成本極低；完整位置仍由概覽窗顯示。
+        """
         st = self._state
         w = max(self.winfo_width(), 400)
         cx = (st.cursor_ms - st.view_start_ms) * st.px_per_ms
-        if not (0 <= cx <= w) or not self.find_withtag("playhead_line"):
+        if not (0 <= cx <= w) or not self.find_withtag("playhead_head"):
             self._request_redraw()
             return
-        h = self.winfo_height() - OVERVIEW_H
-        self.coords("playhead_line", cx, 0, cx, h)
+        short = RULER_H + 2
+        self.coords("playhead_line", cx, 0, cx, short)
         self.coords("playhead_head", cx - 4, 0, cx + 4, 0, cx, 6)
+        if not getattr(st, "playing", False):
+            # 停播拖曳：拖曳途中保持短線（全高 coords() 每次 ~200ms），
+            # 停手 120ms 後先補回全高線。
+            schedule = getattr(self, "_schedule_full_line", None)
+            if callable(schedule):
+                schedule()
+
+    def _schedule_full_line(self) -> None:
+        """停播拖曳結束後補回全高播放頭（debounce，避免拖曳期間卡死）。"""
+        after = getattr(self, "after", None)
+        if not callable(after):          # 測試 stub／未 realized widget
+            return
+        if self._full_line_after is not None:
+            try:
+                self.after_cancel(self._full_line_after)
+            except (ValueError, tk.TclError):
+                pass
+        self._full_line_after = after(120, self._apply_full_line)
+
+    def _apply_full_line(self) -> None:
+        self._full_line_after = None
+        st = self._state
+        if getattr(st, "playing", False):
+            return
+        if not self.find_withtag("playhead_line"):
+            return
+        w = max(self.winfo_width(), 400)
+        cx = (st.cursor_ms - st.view_start_ms) * st.px_per_ms
+        if 0 <= cx <= w:
+            self.coords("playhead_line", cx, 0, cx,
+                        playhead_line_height(False, self.winfo_height()))
+
+    def refresh_playhead_height(self) -> None:
+        """播放狀態改變時由 EditorPage 呼叫：即刻重畫正確嘅播放頭高度。"""
+        st = self._state
+        if getattr(st, "playing", False) and self._full_line_after is not None:
+            cancel = getattr(self, "after_cancel", None)
+            if callable(cancel):
+                try:
+                    cancel(self._full_line_after)
+                except (ValueError, tk.TclError):
+                    pass
+            self._full_line_after = None
+        self._request_redraw()
+
+    def _refresh_current_line_blocks(self) -> None:
+        """換行時只改新／舊行字塊嘅 fill（``follow`` 局部快路徑）。
+
+        全量 ``delete("all")`` + 重建 235 個 item 喺可見視窗會令 Tk 偶發
+        ~350ms 卡頓，實測把預覽由 25fps 拖到 14-17fps。
+        """
+        st = self._state
+        new = st.current_line_i
+        old = self._shown_current_line
+        if old == new or not self._rect_items:
+            return
+        for rect, item in zip(self._rects, self._rect_items):
+            line_i, word_i, char_i = rect[0], rect[1], rect[2]
+            if line_i not in (old, new) or line_i >= len(st.lines):
+                continue
+            words = st.lines[line_i].get("words") or []
+            if word_i >= len(words):
+                continue
+            estimated = bool(words[word_i].get("estimated"))
+            fill = (theme.BLOCK_EST_FILL if estimated else
+                    theme.BLOCK_FILL if line_i != new else theme.BLOCK_FILL_CURRENT)
+            if st.selected == (line_i, word_i, char_i):
+                fill = theme.ACCENT_DIM
+            self.itemconfigure(item, fill=fill)
+        self._shown_current_line = new
 
     def _scroll_to_line(self, line_i: int) -> None:
         """垂直捲動令當前行 lane 入鏡——**已經入鏡就唔捲**。
@@ -336,6 +425,7 @@ class TimelineCanvas(tk.Canvas):
                                      indices=indices, n_lanes=n_lanes)
         current_line = st.current_line_i
         selected = st.selected
+        self._rect_items = []
         for line_i, word_i, char_i, x0, y0, x1, y1, label in self._rects:
             word = st.lines[line_i]["words"][word_i]
             estimated = bool(word.get("estimated"))
@@ -350,14 +440,15 @@ class TimelineCanvas(tk.Canvas):
             width = 1
             if is_sel:
                 fill, outline, width = theme.ACCENT_DIM, theme.ACCENT, 2
-            self.create_rectangle(x0, y0, x1, y1, fill=fill, outline=outline,
-                                  width=width,
-                                  dash=(2, 2) if estimated else ())
+            self._rect_items.append(self.create_rectangle(
+                x0, y0, x1, y1, fill=fill, outline=outline, width=width,
+                dash=(2, 2) if estimated else ()))
             # 文字：夠寬先畫（聚合模式 label = 詞/整句）
             if x1 - x0 >= 14:
                 self.create_text((x0 + x1) / 2, (y0 + y1) / 2,
                                  text=label,
                                  fill=theme.BLOCK_TEXT, font=(theme.ui_font_family(), 10))
+        self._shown_current_line = current_line
 
         # --- 無字幕區段斜紋（R5）：>3 秒冇行覆蓋嘅 gap ---
         lane_bottom = y_top + n_lanes * LANE_H
@@ -366,9 +457,12 @@ class TimelineCanvas(tk.Canvas):
         # --- 播放頭 ---
         cx = (st.cursor_ms - view) * ppm
         if 0 <= cx <= w:
-            # tag 化：cursor 更新時只 coords() 移動，唔重建整個畫布（UI-S10）
-            self.create_line(cx, 0, cx, self.winfo_height() - OVERVIEW_H,
-                             fill=theme.ACCENT, width=2, tags=("playhead_line",))
+            # 播放時只畫刻度區短線（全高 coords() 會拖垮 canvas）；
+            # 停播係靜態，回復用戶原本想要嘅全高線，無移動成本。
+            line_h = playhead_line_height(getattr(st, "playing", False),
+                                          self.winfo_height())
+            self.create_line(cx, 0, cx, line_h, fill=theme.ACCENT,
+                             width=2, tags=("playhead_line",))
             self.create_polygon(cx - 4, 0, cx + 4, 0, cx, 6, fill=theme.ACCENT,
                                 outline="", tags=("playhead_head",))
 

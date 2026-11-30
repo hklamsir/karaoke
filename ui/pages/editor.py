@@ -35,6 +35,39 @@ FETCH_MS = 100      # ←→ 游標步長
 FINE_MS = 10        # Shift ←→
 FRAME_MS = 17       # Ctrl ←→ ≈ 1 帧 @60fps
 
+#: 播放游標輪詢間隔（ms）。原本固定 ``after(30)``，但 `after` 係「30ms 之後才
+#: 排」，唔會扣返 callback 自己用咗嘅時間：實測每個 tick 約 16ms（PIL 縮放 +
+#: Tk 重畫），實際間隔變成 ~40ms，30fps 片只出到 24–26fps。
+#: 改為 20ms 並按 deadline 排程：重複幀直接命中 `_frame_photo_cache`，成本近零，
+#: 但每次真換幀都一定捉得到（30fps 內容 → 30 次不同幀／秒）。
+POLL_INTERVAL_MS = 20
+
+
+def next_poll(now: float, due: float,
+              interval_ms: int = POLL_INTERVAL_MS) -> tuple[int, float]:
+    """計算下一次輪詢的延遲（deadline 式，非固定 ``after``）。
+
+    ``after(30)`` 的問題是「30ms **之後**」才排，callback 自己用掉的 16ms 不會
+    被扣回，實際間隔變成 ~46ms。改為固定節奏：每次記住本次 tick 的預定起始
+    時間 ``due``，下一次就排 ``due + interval``，於是 callback 越快，等待越長，
+    平均間隔恆定在 ``interval_ms``。
+
+    Args:
+        now: 現在時間（``time.monotonic()`` 秒）。
+        due: 今次 tick 的預定起始時間；``0`` 或位於未來代表首次／被重設。
+        interval_ms: 目標間隔（ms）。
+
+    Returns:
+        ``(delay_ms, next_due)``；``delay_ms`` 永遠 >= 1，避免 0ms 忙等。
+    """
+    interval = interval_ms / 1000.0
+    if due <= 0 or due > now:
+        due = now
+    next_start = due + interval
+    if next_start <= now:        # 落後（工作超過間隔）：由現在重新起算，唔追債
+        next_start = now + interval
+    return max(1, int(round((next_start - now) * 1000))), next_start
+
 PREVIEW_EXTRA_H = 80    # 用戶需求：影片預覽窗格 +80px（時間軸相應 -80px）→ 波形 192 擠得落
 MIN_TIMELINE_H = 200    # 時間軸最少高度：再縮就見唔到波形 + 字幕塊
 LEFT_W = 386            # 左欄闊度：歌詞樹 5 欄 370 + scrollbar 8 + 邊框/內距 8
@@ -55,6 +88,8 @@ class EditorPage(ttkb.Frame):
         # _poll_position()，而該方法尾又自我重排 → 開 3 個檔就有 3 條
         # 永不停止的 30ms 鏈，每條都觸發全量重繪（CPU 白燒、越用越卡）。
         self._polling = False
+        #: 下一個輪詢 deadline（``time.monotonic()`` 秒）；0 = 未排程。
+        self._poll_due = 0.0
         self._edit_target_i = None  # inline 修改歌詞目標行
         # ▲▼ 連撳合併 undo 用：記住上一個 timing command、目標字、時間戳
         self._spin_cmd: SetCharTiming | None = None
@@ -712,23 +747,40 @@ class EditorPage(ttkb.Frame):
         if self._polling:
             return
         self._polling = True
+        self._poll_due = 0.0        # 重新起算，唔好帶住停播前嘅舊 deadline
         self._poll_position()
 
     def _poll_position(self) -> None:
-        """播放中每 30ms 更新游標（§6.6）。"""
+        """播放中每 :data:`POLL_INTERVAL_MS` 更新游標（§6.6）。
+
+        ⚠️ 唔可以再寫 ``self.after(30, ...)``：``after`` 係「N ms **之後**」才排，
+        唔會扣返 callback 自己用咗嘅時間。實測每 tick 約 16ms（PIL 縮放＋Tk
+        重畫），實際間隔就變成 ~40ms，30fps 片只出 24–26fps。改為按 deadline
+        排程，令平均間隔貼近 :data:`POLL_INTERVAL_MS`。
+        """
         engine = self._audio
         if engine is None or not engine.available:
             # 鏈條到此結束：唔重排，但**必須**清旗標，否則之後永遠唔會再啟動
             self._polling = False
             return
-        if engine.playing:
+        playing = bool(engine.playing)
+        if playing != getattr(self._state, "playing", False):
+            self._state.playing = playing
+            # 播放頭高度跟狀態轉變：播放時刻度短線，停播回復全高線。
+            # 只通知時間軸一次，唔經 state.notify() 免得其他 observer 全量重畫。
+            timeline = getattr(self, "_timeline", None)
+            if timeline is not None and hasattr(timeline, "refresh_playhead_height"):
+                timeline.refresh_playhead_height()
+        if playing:
             self._state.set_cursor(engine.position_ms())
             if self._play_btn["text"] != "⏸":
                 self._play_btn.configure(text="⏸")
         else:
             if self._play_btn["text"] != "▶":
                 self._play_btn.configure(text="▶")
-        self.after(30, self._poll_position)
+        delay, self._poll_due = next_poll(time.monotonic(), self._poll_due,
+                                          POLL_INTERVAL_MS)
+        self.after(delay, self._poll_position)
 
     def _toggle_play(self) -> None:
         engine = self._audio

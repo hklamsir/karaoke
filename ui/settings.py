@@ -43,6 +43,9 @@ _DEFAULTS: dict[str, Any] = {
     "preview_zoom": "fit",
     #: 自訂解析度 [闊, 高]（只用於 preview_res="custom"）
     "preview_res_custom": [1920, 1080],
+    #: 方案 A / M1：大預覽改用連續解碼 raw frame（失敗自動回落 2fps ThumbCache）。
+    #: 設 False 可以一鍵退回舊路徑，唔使改程式碼。
+    "preview_frames": True,
     #: 逐字微調「＋ 字」新字預設時長（ms）——用戶 2026-11-11：「時間可以是 0.1 秒」
     "char_insert_ms": 100,
     #: 新增歌詞行時，若果冇拖曳範圍／冇游標，預設的句子長度（ms）

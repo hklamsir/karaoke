@@ -2,26 +2,90 @@
 """preview — 大 preview 窗（計劃書 §6.7；版面依據 02_編輯器.html）。
 
 三部分：所選成品比例的影片畫面框（ADR-051，+字幕疊圖）｜當前字幕卡｜2fps scrub strip。
-畫面來源三層降級（§6.7.3）：L1 縮圖快取（預設）→ L2 高清單幀 → （L3 串流禁用）。
-播放時 = 音訊行真實時間，每 0.5s 換下一張縮圖（§6.7.3 粗略預覽，夠校時間軸用）。
+**大畫面（方案 A / M1+M2）**：ffmpeg rawvideo pipe → 30fps frame ring → retained Canvas item；
+播放時跟音訊時間逐幀更新，唔係早年「每 0.5s 換一張縮圖」嘅粗略預覽。
+2fps ``ThumbCache`` 而家只負責 scrub strip 同失敗時嘅後備；strip 由 worker 用 PIL
+合成**一張**長條圖（A3），主線程只有一個 Canvas image item；「高清單幀」仍可手動抽。
+長片（>30 分鐘）嘅按需單幀抽取已搬去 worker（A4），等緊期間顯示上一幀。
 """
 
 from __future__ import annotations
 
 import logging
 import subprocess
+import threading
+import time
 import tkinter as tk
+from collections import deque
 from pathlib import Path
 
 import ttkbootstrap as ttkb
 
 from .. import theme
 from ..uicall import ui_call
-from .overlay import draw_overlay
+from .overlay import (OVERLAY_TAG, draw_overlay, overlay_state_key,
+                      update_overlay_colors)
 
 LOGGER = logging.getLogger("karaoke.ui.preview")
 
 STRIP_H = 40
+#: A3：strip 每格最少闊度（px）；太薄會變色條，睇唔出場景。
+STRIP_MIN_CELL_W = 20
+#: A3：最多合成幾多格，防止超長片把一張圖撐到幾萬 px。
+STRIP_MAX_CELLS = 120
+
+
+def compose_strip_image(paths: list[Path], width: int,
+                        height: int = STRIP_H):
+    """把抽稀縮圖併成一張長條（worker thread 用）。
+
+    A3 目的：舊版每個縮圖係一個 Canvas image item + 一個邊框 item，
+    500 張片就有 1000+ item，載入要分 13 批、每批 freeze UI 24ms；
+    合成單圖之後主線程只需要一個 ``ImageTk.PhotoImage``。
+
+    Args:
+        paths: 已抽稀嘅縮圖 PNG 路徑（可以包含唔存在／壞檔）。
+        width: 目標長條闊度（等於 strip 畫布闊度）；每格按比例分配。
+        height: 長條高度（預設 ``STRIP_H``）。
+
+    Returns:
+        PIL ``Image``；冇可用縮圖／缺 Pillow 就返 ``None``。
+    """
+    try:
+        from PIL import Image, ImageDraw
+    except ImportError:                      # 缺 Pillow：caller 靜靜回落
+        return None
+    images = []
+    for path in paths:
+        try:
+            with Image.open(path) as im:
+                im.load()
+                images.append(im.convert("RGB"))
+        except (OSError, ValueError):
+            continue
+    if not images or width <= 0 or height <= 0:
+        return None
+    n = len(images)
+    out = Image.new("RGB", (max(n, width), height), "#101010")
+    draw = ImageDraw.Draw(out)
+    for k, im in enumerate(images):
+        x0 = round(k * width / n)
+        x1 = max(x0 + 1, round((k + 1) * width / n))
+        cell_w = x1 - x0
+        iw, ih = im.size
+        target = cell_w / height
+        # 置中裁切再縮放，避免 16:9 縮圖被硬拉變形
+        if iw / ih > target:
+            crop_w = max(1, int(ih * target))
+            left = (iw - crop_w) // 2
+            im = im.crop((left, 0, left + crop_w, ih))
+        else:
+            crop_h = max(1, int(iw / target))
+            top = (ih - crop_h) // 2
+            im = im.crop((0, top, iw, top + crop_h))
+        out.paste(im.resize((cell_w, height), Image.Resampling.BILINEAR), (x0, 0))
+        draw.line([(x0, 0), (x0, height)], fill="#2a2a2a")
+    return out
 
 #: ADR-032：預覽解析度（"auto" = 跟 timings.json 的 PlayRes，即輸出影片的真實解析度）
 RES_PRESETS: list[tuple[str, str]] = [
@@ -88,10 +152,33 @@ class PreviewPane(ttkb.Frame):
         self._photo: tk.PhotoImage | None = None       # 防 GC（Tk image 唔自動回收）
         #: 原片真實尺寸（畫面比例用；ADR-046）。``None`` = 未 probe，退回 PlayRes。
         self._source_size: tuple[int, int] | None = None
-        self._photo_cache: dict[int, tk.PhotoImage] = {}   # frame idx → PhotoImage（LRU 3）
-        self._strip_photos: list[tk.PhotoImage] = []
-        self._strip_items: list[int] = []
+        self._photo_cache: dict[int, tk.PhotoImage] = {}   # ThumbCache frame idx → PhotoImage（LRU 3）
+        # A4：on_demand 單幀抽取搬去 worker；等緊期間顯示上一幀。
+        self._thumb_token = 0                          # 換片 generation 守衛
+        self._single_pending: set[int] = set()         # 已派 worker 嘅 frame idx
+        self._last_thumb_photo: tk.PhotoImage | None = None   # 重啟期間嘅替代畫面
+        # 方案 A / M1：連續解碼嘅 raw frame（30fps），同 2fps strip 分開。
+        self._frames = None
+        self._frame_photo_cache: dict[int, tk.PhotoImage] = {}  # FrameSource idx → PhotoImage（LRU 3）
+        # M2：retained canvas items + cursor 快路徑守衛
+        self._overlay_key: tuple = ()
+        self._last_card_at = 0.0
+        self._last_card_line: int | None = None
+        self._full_redraw_pending = False
+        #: 相容舊測試／外部 monkeypatch：佢哋會無參數覆寫 ``_redraw_video``。
+        self._redraw_reason = ""
+        # M2：狀態列實際 delivered FPS（最近 1 秒），唔靠肉眼估。
+        self._frame_times: deque[float] = deque()
+        self._last_noted_idx = -1
+        self._last_fps_at = 0.0
+        self._fps_text = ""
+        self._status_base = ""
+        # A3：strip 合成單圖（舊版逐張 PhotoImage 保留欄位做相容，唔再填充）
+        self._strip_photo: tk.PhotoImage | None = None
+        self._strip_token = 0                          # worker generation 守衛
         self._strip_built_for: tuple | None = None     # (video_key, n_expected) 防重複建
+        self._strip_built_w = 0
+        self._strip_resize_after: str | None = None
         self._overlay_on = True
         self._thumb_progress_var = tk.StringVar(value="")
         self._progress: ttkb.Progressbar | None = None
@@ -130,6 +217,7 @@ class PreviewPane(ttkb.Frame):
         self._strip.pack(fill="x", padx=2, pady=(2, 2))
         self._strip.bind("<Button-1>", self._on_strip_click)
         self._strip.bind("<B1-Motion>", self._on_strip_click)
+        self._strip.bind("<Configure>", self._on_strip_configure)
 
         # --- 進度 / 狀態行（含 ADR-032 解析度與縮放）---
         row = ttkb.Frame(self, bootstyle="light")
@@ -176,6 +264,8 @@ class PreviewPane(ttkb.Frame):
                     command=self._open_external_player).pack(side="right")
 
         state.add_observer(self._on_state_change)
+        # 關窗／拆頁要 terminated ffmpeg，唔好留孤兒 process。
+        self.bind("<Destroy>", lambda _e: self._stop_frames())
 
     # ------------------------------------------------------------------
     # 對外
@@ -197,6 +287,240 @@ class PreviewPane(ttkb.Frame):
     def _ui_call(self, fn) -> None:
         """由 worker thread 排 callback 落主線程（冇 mainloop／已關窗就放棄）。"""
         ui_call(self, fn)
+
+    # ------------------------------------------------------------------
+    # 方案 A / M1：連續解碼 raw frame（失敗回落 ThumbCache）
+    # ------------------------------------------------------------------
+
+    def _stop_frames(self) -> None:
+        """叫停 raw frame reader；用 getattr 兼容只实现部分介面的測試 stub。"""
+        frames = getattr(self, "_frames", None)
+        if frames is not None:
+            frames.stop()
+        self._frames = None
+        cache = getattr(self, "_frame_photo_cache", None)
+        if cache is not None:
+            cache.clear()
+        if getattr(self, "_fps_text", ""):
+            self._fps_text = ""
+            self._frame_times.clear()
+            self._last_noted_idx = -1
+            self._set_status(self._status_base)
+
+    def _start_frames(self, video: Path, ffmpeg: str, duration_ms: int,
+                      ffprobe: str = "") -> None:
+        """啟動 FrameSource；設定旗標或啟動失敗就靜靜回落 2fps 路徑。"""
+        from .. import settings as ui_settings
+        if not ui_settings.load().get("preview_frames", True):
+            return
+        try:
+            from ..frames import FrameSource
+        except ImportError as exc:                  # 缺依賴唔好令預覽整個死掉
+            LOGGER.warning("FrameSource 不可用，回落縮圖：%s", exc)
+            return
+        # fps 交畀 FrameSource 按原片探測：固定 30 會令 25fps 片被複製成 30fps，
+        # 狀態列因此報大數（實際內容仍然 25fps）。
+        source = FrameSource(video, ffmpeg, duration_ms=duration_ms,
+                             ffprobe=ffprobe)
+        if source.start():
+            self._frames = source
+        else:
+            LOGGER.warning("raw frame 啟動失敗，回落縮圖：%s", source.error)
+
+    def _frame_photo(self, frame, target_w: float):
+        """主 thread 先好生 ``ImageTk.PhotoImage``；Tk 唔俾 worker thread 碰。
+
+        Args:
+            frame: :class:`ui.frames.Frame`（worker 只生 bytes）。
+            target_w: 畫面目標闊度（px）。
+
+        Returns:
+            PhotoImage；無 Pillow 或轉換失敗返 ``None``（caller 回落縮圖）。
+        """
+        idx = frame.idx
+        photo = self._frame_photo_cache.get(idx)
+        if photo is not None:
+            return photo
+        try:
+            from PIL import Image, ImageTk
+            tw = max(1, min(1600, int(round(target_w))))
+            th = max(1, int(round(frame.height * tw / frame.width)))
+            image = Image.frombytes("RGB", (frame.width, frame.height), frame.data)
+            if (tw, th) != image.size:
+                image = image.resize((tw, th), Image.Resampling.BILINEAR)
+            photo = ImageTk.PhotoImage(image)
+        except Exception as exc:  # noqa: BLE001 — 缺 Pillow / TclError 都要有後路
+            LOGGER.warning("raw frame 轉 PhotoImage 失敗：%s", exc)
+            return None
+        self._frame_photo_cache[idx] = photo
+        while len(self._frame_photo_cache) > 3:
+            self._frame_photo_cache.pop(next(iter(self._frame_photo_cache)))
+        return photo
+
+    # ------------------------------------------------------------------
+    # M2：retained item 快路徑 helpers
+    # ------------------------------------------------------------------
+
+    def _thumb_photo(self, idx: int, target_w: float):
+        """2fps 縮圖後備路徑（M1 保留 App 功能用）。
+
+        A4：on_demand（>30 分鐘長片）嘅單幀抽取實測 ~120ms，唔可以喺主線程
+        同步跑。快取冇貨就派 worker 抽，並即刻返**上一幀**——畫面唔會 freeze，
+        抽好之後再由 :meth:`_on_single_ready` 補上。
+        """
+        if self._thumbs is None:
+            return None
+        photo = self._photo_cache.get(idx)
+        if photo is not None:
+            return photo
+        thumbs = self._thumbs
+        if thumbs.on_demand and not thumbs.has_single(idx):
+            self._request_single(idx, thumbs)
+            return self._last_thumb_photo
+        return self._load_thumb_photo(thumbs, idx, idx * 1000 // thumbs.FPS, target_w)
+
+    def _load_thumb_photo(self, thumbs, idx: int, ms: int, target_w: float):
+        """主線程由 PNG 建 ``PhotoImage``（Tk 唔俾 worker thread 碰）。
+
+        on_demand 模式加多一層保險：快取突然冇貨（例如被清）都唔好喺主線程
+        觸發 ffmpeg，寧願繼續顯示上一幀。
+        """
+        photo = self._photo_cache.get(idx)
+        if photo is not None:
+            return photo
+        if thumbs.on_demand and not thumbs.has_single(idx):
+            return self._last_thumb_photo
+        path = thumbs.frame_path(ms)
+        if path is None or not Path(path).is_file():
+            return self._last_thumb_photo
+        try:
+            photo = self._fit_photo(tk.PhotoImage(file=str(path)), target_w)
+        except Exception as exc:   # noqa: BLE001
+            LOGGER.warning("縮圖載入失敗：%s", exc)
+            return self._last_thumb_photo
+        self._photo_cache[idx] = photo
+        while len(self._photo_cache) > 3:
+            self._photo_cache.pop(next(iter(self._photo_cache)))
+        self._last_thumb_photo = photo
+        return photo
+
+    def _request_single(self, idx: int, thumbs) -> None:
+        """派 worker 抽 on_demand 單幀；同一 idx 只派一次。
+
+        拖曳 scrub 時游標會快速跳過好多 idx，所以最多容許兩個未完成請求，
+        其餘繼續顯示上一幀——寧願畫面停一停，都好過一次開幾十個 ffmpeg。
+        """
+        if idx in self._single_pending or len(self._single_pending) >= 2:
+            return
+        self._single_pending.add(idx)
+        token = self._thumb_token
+        ms = idx * 1000 // thumbs.FPS
+
+        def worker() -> None:
+            try:
+                path = thumbs.frame_path(ms)
+            except Exception as exc:   # noqa: BLE001
+                LOGGER.warning("按需抽單幀失敗：%s", exc)
+                path = None
+            self._ui_call(
+                lambda: self._on_single_ready(idx, path, token, thumbs))
+
+        threading.Thread(target=worker, name="thumb-single", daemon=True).start()
+
+    def _on_single_ready(self, idx: int, path, token: int, thumbs) -> None:
+        """worker 抽完：先過作廢守衛，仲需要呢幀才重畫。"""
+        self._single_pending.discard(idx)
+        if token != self._thumb_token or thumbs is not self._thumbs:
+            return
+        if path is None or not Path(path).is_file():
+            return
+        if self._needed_thumb_idx() != idx:
+            return          # 游標已走遠；檔案留在快取，下次真正需要時直接用
+        self._redraw_video(reason="cursor")
+
+    def _needed_thumb_idx(self) -> int:
+        """目前游標對應嘅 thumb frame idx（``-1`` = 冇縮圖來源）。"""
+        thumbs = self._thumbs
+        if thumbs is None:
+            return -1
+        return max(0, min(thumbs.expected - 1,
+                          int(self._state.cursor_ms / 1000 * thumbs.FPS)))
+
+    def _current_photo(self, target_w: float):
+        """優先 raw frame，失敗回落 2fps 縮圖。"""
+        frames = getattr(self, "_frames", None)
+        if frames is not None and frames.running:
+            frame = frames.frame_at(self._state.cursor_ms)
+            if frame is not None:
+                photo = self._frame_photo(frame, target_w)
+                if photo is not None:
+                    self._note_frame(frame.idx)
+                    return photo
+        if self._thumbs is not None:
+            idx = max(0, min(self._thumbs.expected - 1,
+                             int(self._state.cursor_ms / 1000 * self._thumbs.FPS)))
+            return self._thumb_photo(idx, target_w)
+        return None
+
+    @staticmethod
+    def _put_image(canvas, photo, x: float, y: float) -> None:
+        """保留同一個 image item；新幀只換圖／坐標，唔重建。"""
+        if canvas.find_withtag("pv-image"):
+            canvas.itemconfigure("pv-image", image=photo)
+            canvas.coords("pv-image", x, y)
+        else:
+            canvas.create_image(x, y, image=photo, anchor="nw", tags=("pv-image",))
+
+    def _overlay_key_now(self) -> tuple:
+        style = self._state.doc.get("style") or {}
+        return overlay_state_key(self._state.lines, style, self._state.cursor_ms)
+
+    def _set_status(self, base: str) -> None:
+        """狀態列統一出口：本體訊息 + 實際 delivered FPS。"""
+        self._status_base = base
+        suffix = f" · {self._fps_text}" if self._fps_text else ""
+        self._thumb_progress_var.set(base + suffix)
+
+    def _note_frame(self, idx: int) -> None:
+        """記低一次新幀交付，每 500ms 更新狀態列嘅實際 FPS。
+
+        FPS 以「視窗內首尾時間差」計算，而唔係直接數一秒內幾個 timestamp：
+        後者會把邊界上剛好 1.0s 的那一幀也數進去，30fps 的片會顯示 31fps。
+        """
+        if idx == self._last_noted_idx:
+            return
+        self._last_noted_idx = idx
+        now = time.monotonic()
+        self._frame_times.append(now)
+        while self._frame_times and now - self._frame_times[0] > 1.0:
+            self._frame_times.popleft()
+        if now - self._last_fps_at < 0.5:
+            return
+        self._last_fps_at = now
+        times = self._frame_times
+        fps = 0
+        if len(times) >= 5:                       # 太少樣本會計出離譜數字
+            span = times[-1] - times[0]
+            if span > 0.05:
+                fps = round((len(times) - 1) / span)
+        text = f"實時幀 {fps}fps" if fps else "實時幀"
+        if text != self._fps_text:
+            self._fps_text = text
+            self._set_status(self._status_base)
+
+    def _request_full_redraw(self) -> None:
+        """非 cursor 事件 debounce 到下一幀（~16ms），避免拖曳時連續重建。"""
+        if self._full_redraw_pending:
+            return
+        self._full_redraw_pending = True
+        try:
+            self.after(16, self._do_full_redraw)
+        except tk.TclError:       # 視窗已關
+            self._full_redraw_pending = False
+
+    def _do_full_redraw(self) -> None:
+        self._full_redraw_pending = False
+        self._redraw_video()
 
     def _pick_source_video(self) -> None:
         """換「最終要燒錄」原片（寫入 timings.json 的 ``source.video``）。"""
@@ -272,6 +596,7 @@ class PreviewPane(ttkb.Frame):
         self._source_size = size
         # 原片尺寸變 → contain 後畫面闊度（vw）亦變，舊縮圖快取比例唔再啱用
         self._photo_cache.clear()
+        self._frame_photo_cache.clear()
         self._redraw_video()
 
     def _frame_geometry(self, w: float, h: float) -> tuple[float, float, float, float, float]:
@@ -351,6 +676,7 @@ class PreviewPane(ttkb.Frame):
         ui_settings.save(data)
         self._sync_play_res(mode)
         self._photo_cache.clear()      # 舊尺寸的縮圖快取唔可以重用
+        self._frame_photo_cache.clear()
         self._redraw_video()
 
     def _sync_play_res(self, mode: str) -> None:
@@ -444,7 +770,14 @@ class PreviewPane(ttkb.Frame):
         return True
 
     def start_thumbs(self, video: Path | None, ffmpeg: str, ffprobe: str) -> None:
-        """開檔 / 原片指定後啟動縮圖抽取（背景 thread；§6.7.4）。"""
+        """開檔 / 原片指定後啟動縮圖抽取（背景 thread；§6.7.4）。
+
+        方案 A / M1：同時啟動 raw frame reader 做**大畫面**；strip 仍用
+        ThumbCache，兩條路徑互不影響。任何一條失敗都唔會拖累另一條。
+        """
+        stopper = getattr(self, "_stop_frames", None)
+        if callable(stopper):
+            stopper()
         # 換片：叫停上一條抽取 thread（§2.3 —— ThumbCache.cancelled 以前
         # 寫好檢查邏輯但全 codebase 冇一處設 True，是死代碼）。
         task = self._thumbs_task
@@ -453,20 +786,39 @@ class PreviewPane(ttkb.Frame):
             LOGGER.debug("已叫停上一條縮圖抽取")
         self._thumbs_task = None
         self._thumbs = None
-        self._thumb_progress_var.set("")
+        # A4：換片要作廢仲跑緊嘅單幀 worker，否則舊片縮圖可能補上畫面。
+        self._thumb_token = getattr(self, "_thumb_token", 0) + 1
+        self._single_pending = set()
+        self._last_thumb_photo = None
+        photo_cache = getattr(self, "_photo_cache", None)
+        if photo_cache is not None:
+            photo_cache.clear()
+        # 清走上一條片嘅 strip，並作廢仲跑緊嘅合成 worker，避免換片後
+        # 短暫見到舊片縮圖。
+        self._strip_token = getattr(self, "_strip_token", 0) + 1
+        self._strip_photo = None
+        self._strip_built_for = None
+        self._strip_built_w = 0
+        strip = getattr(self, "_strip", None)
+        if strip is not None:
+            strip.delete("all")
+        set_status = getattr(self, "_set_status", self._thumb_progress_var.set)
+        set_status("")
         if video is None or not video.is_file():
-            self._thumb_progress_var.set("原片已移動，無法顯示預覽")
+            set_status("原片已移動，無法顯示預覽")
             return
         from ..thumbs import ThumbCache
         cache = ThumbCache(video, ffmpeg, ffprobe)
         self._thumbs_task = cache
+        # 大畫面改食 raw frame；duration 直接 reuse ThumbCache 已 probe 嘅值。
+        if ffmpeg:
+            self._start_frames(video, ffmpeg, cache.duration_ms, ffprobe)
 
         def on_progress(done: int, total: int) -> None:
             # 換片後舊任務仍可能報進度 —— 只認目前這一條（UI-S1）
             if cache is not self._thumbs_task:
                 return
-            self._ui_call(lambda: self._thumb_progress_var.set(
-                f"抽縮圖中… {done}/{total}"))
+            self._ui_call(lambda: set_status(f"抽縮圖中… {done}/{total}"))
 
         def on_done(ok: bool) -> None:
             self._ui_call(lambda: self._on_thumbs_ready(cache, ok))
@@ -476,7 +828,12 @@ class PreviewPane(ttkb.Frame):
             on_done(ok)
 
         import threading
-        self._thumb_progress_var.set("準備縮圖…")
+        if getattr(self, "_frames", None) is not None:
+            if not getattr(self, "_fps_text", ""):
+                self._fps_text = "實時幀"
+            set_status("縮圖準備中…")
+        else:
+            set_status("準備縮圖…")
         threading.Thread(target=worker, daemon=True).start()
 
     def _on_thumbs_ready(self, cache, ok: bool) -> None:
@@ -486,10 +843,10 @@ class PreviewPane(ttkb.Frame):
         if cache is not self._thumbs_task:
             return
         if not ok:
-            self._thumb_progress_var.set("無法抽取縮圖（其他功能全部照用）")
+            self._set_status("無法抽取縮圖（其他功能全部照用）")
             return
         self._thumbs = cache
-        self._thumb_progress_var.set(
+        self._set_status(
             f"縮圖快取 {cache.count_files()} 張" +
             ("（長片：按需抽）" if cache.on_demand else ""))
         self._build_strip()
@@ -524,7 +881,20 @@ class PreviewPane(ttkb.Frame):
         # PNG 而 freeze UI（實測 542 張）；行編輯唔影響 strip 內容
         if reason == "load":
             self._build_strip()
-        self._redraw_video()
+        if reason in ("cursor", "follow"):
+            # 只換 background 上嘅 image + 逐字顏色；其餘事件先重建。
+            # "follow"（換行）以前行全量重畫，實測每次 ~350ms Tk 卡頓，
+            # 把 25fps 間歇拖到 14-17fps；疊圖 key 本身已經包住可見行，
+            # 快路徑會自己局部重建疊圖，所以跟 "cursor" 同一條路就夠。
+            # 用 instance flag 而唔係 kwarg，留返舊測試無參數 monkeypatch 嘅相容性。
+            self._redraw_reason = "cursor"
+            try:
+                self._redraw_video()
+            finally:
+                self._redraw_reason = ""
+            self._redraw_strip_playhead()
+            return
+        self._request_full_redraw()
         self._redraw_strip_playhead()
 
     def _current_line(self) -> tuple[int, dict] | None:
@@ -564,8 +934,22 @@ class PreviewPane(ttkb.Frame):
             return photo.subsample(max(1, int(round(1 / ratio))))
         return photo
 
-    def _redraw_video(self) -> None:
+    def _redraw_video(self, *, reason: str = "") -> None:
+        """畫面重畫；``reason="cursor"`` 行 retained快路徑（M2）。
+
+        cursor tick 每 30ms 一次，唔可以每次 ``delete("all")`` 重建背景／
+        字幕（每個字 9–10 個 item）。快路徑只換 image item 同逐字 fill。
+
+        Args:
+            reason: ``"cursor"`` 行快路徑；其餘／空白 = 全量重畫。
+                空白時會讀 ``_redraw_reason``（相容舊 monkeypatch）。
+        """
+        reason = reason or getattr(self, "_redraw_reason", "") or "full"
         canvas = self._video_canvas
+        if reason == "cursor" and canvas.find_withtag("pv-bg"):
+            self._update_video_cursor()
+            return
+
         canvas.delete("all")
         w = max(canvas.winfo_width(), 100)
         h = max(canvas.winfo_height(), 60)
@@ -574,41 +958,59 @@ class PreviewPane(ttkb.Frame):
         self._view_info_var.set(self._info_text(scale))
         # ADR-051：先畫成品框（黑底 = 燒錄時補的黑邊），再把原片 contain 置中
         vx, vy, vw, vh = self._content_box(x0, y0, fw, fh)
-        canvas.create_rectangle(x0, y0, x0 + fw, y0 + fh, fill="#000000", outline="")
+        canvas.create_rectangle(x0, y0, x0 + fw, y0 + fh, fill="#000000",
+                                outline="", tags=("pv-bg",))
 
         self._photo = None
-        if self._thumbs is not None:
-            idx = max(0, min(self._thumbs.expected - 1,
-                             int(self._state.cursor_ms / 1000 * self._thumbs.FPS)))
-            # ⚠️ 播放時 notify("cursor") 每 30ms 一次 —— 唔可以每次重新載入 PNG
-            # （實測會卡）。cache by frame idx（LRU 3），同一幀直接重用。
-            photo = self._photo_cache.get(idx)
-            if photo is None:
-                path = self._thumbs.frame_path(idx * 1000 // self._thumbs.FPS)
-                if path is not None and Path(path).is_file():
-                    try:
-                        photo = self._fit_photo(tk.PhotoImage(file=str(path)), vw)
-                        self._photo_cache[idx] = photo
-                        while len(self._photo_cache) > 3:
-                            self._photo_cache.pop(next(iter(self._photo_cache)))
-                    except Exception as exc:   # noqa: BLE001
-                        LOGGER.warning("縮圖載入失敗：%s", exc)
-            if photo is not None:
-                self._photo = photo
-                canvas.create_image(vx, vy, image=photo, anchor="nw")
-        else:
+        photo = self._current_photo(vw)
+        if photo is not None:
+            self._photo = photo
+            self._put_image(canvas, photo, vx, vy)
+        elif self._thumbs is None:
             canvas.create_text(x0 + fw / 2, y0 + fh / 2, text="冇預覽畫面",
                                fill=theme.FG_DIM, font=(theme.ui_font_family(), 11))
-        canvas.create_rectangle(x0, y0, x0 + fw, y0 + fh, outline=theme.BORDER)
+        canvas.create_rectangle(x0, y0, x0 + fw, y0 + fh, outline=theme.BORDER,
+                                tags=("pv-frame",))
 
-        # 字幕疊圖（§6.7.5）
         if self._overlay_on:
             self._draw_overlay(canvas, x0, y0, fw, fh)
-
+        self._overlay_key = self._overlay_key_now()
         self._update_card()
 
-    def _update_card(self) -> None:
+    def _update_video_cursor(self) -> None:
+        """保留背景／邊框／image item，只換圖同字幕顏色。"""
+        canvas = self._video_canvas
+        w = max(canvas.winfo_width(), 100)
+        h = max(canvas.winfo_height(), 60)
+        x0, y0, fw, fh, _scale = self._frame_geometry(w, h)
+        vx, vy, vw, _vh = self._content_box(x0, y0, fw, fh)
+
+        photo = self._current_photo(vw)
+        if photo is not None:
+            self._photo = photo
+            self._put_image(canvas, photo, vx, vy)
+
+        if self._overlay_on:
+            style = self._state.doc.get("style") or {}
+            key = self._overlay_key_now()
+            if key != self._overlay_key:
+                # 可見行／圓點數變咗 —— 只拆疊圖，背景同影片 item 留低。
+                canvas.delete(OVERLAY_TAG)
+                self._draw_overlay(canvas, x0, y0, fw, fh)
+                self._overlay_key = key
+            else:
+                update_overlay_colors(canvas, self._state.cursor_ms, style)
+        self._update_card(throttle=True)
+
+    def _update_card(self, *, throttle: bool = False) -> None:
+        """字幕卡；``throttle=True`` 時同一行 60ms 內唔重畫 chip。"""
         cur = self._current_line()
+        key = None if cur is None else cur[0]
+        now = time.monotonic()
+        if throttle and key == self._last_card_line and now - self._last_card_at < 0.06:
+            return
+        self._last_card_at = now
+        self._last_card_line = key
         if cur is None:
             self._card_title.set("當前字幕")
             self._card_text.set("—")
@@ -643,51 +1045,79 @@ class PreviewPane(ttkb.Frame):
     # scrub strip
     # ------------------------------------------------------------------
 
-    def _build_strip(self, start_i: int = 0) -> None:
-        """建 scrub strip。**增量分批**（每批 40 張，after 排程）——同步載幾百張
-        PNG 會 freeze UI（實測 542 張卡死）。長片 on-demand 模式只畫空條 + 播放頭。
+    def _build_strip(self, *, force: bool = False) -> None:
+        """建 scrub strip（A3：worker 合成一張長條圖，主線程只有一個 image item）。
+
+        舊版逐張載入 500+ 個 ``tk.PhotoImage`` + 邊框 rectangle，要分 13 批
+        ``after(24)`` 逐批畫；換片／縮放時成個 UI 會 freeze。合成單圖後
+        主線程只做一次 ``ImageTk.PhotoImage``。
+
+        長片 on-demand 模式（>30 分鐘）行為不變：只畫空條 + 播放頭。
         """
         strip = self._strip
         if self._thumbs is None:
             return
         key = (str(self._thumbs.video), self._thumbs.expected)
-        if start_i == 0:
-            if self._strip_built_for == key and self._strip_items:
-                return   # 已建過同一條片，唔好重建
-            strip.delete("all")
-            self._strip_photos.clear()
-            self._strip_items.clear()
-            self._strip_built_for = key
-        w = max(strip.winfo_width(), 100)
-        n = self._thumbs.expected
+        raw_w = strip.winfo_width()
+        if raw_w < 80 and not force:
+            return                      # 版面未 realized，等 <Configure>／thumbs ready 再建
+        w = max(raw_w, 100)
+        if (not force and self._strip_built_for == key
+                and self._strip_photo is not None and self._strip_built_w == w):
+            return   # 已用同一條片、同一闊度建過，唔好重建
+        self._strip_built_for = key
+        self._strip_built_w = w
+        self._strip_token += 1          # 作廢任何仲跑緊嘅舊 worker
+        token = self._strip_token
+        strip.delete("all")
+        self._strip_photo = None
         if self._thumbs.on_demand:
             self._redraw_strip_playhead()
             return
-        # 抽稀：strip 每格起碼 ~10px，唔使 1:1 載全部縮圖
-        target_thumbs = max(1, w // 10)
-        step = max(1, -(-n // target_thumbs))
-        limit = n
-        batch_end = min(limit, start_i + 40)
-        for i in range(start_i, batch_end):
-            if i % step:
-                continue
-            path = self._thumbs.cache_dir / f"{i:05d}.png"
-            if not path.is_file():
-                continue
+        cache = self._thumbs
+        n = cache.expected
+        target_cells = max(1, min(STRIP_MAX_CELLS, w // STRIP_MIN_CELL_W))
+        step = max(1, -(-n // target_cells))
+        paths = [cache.cache_dir / f"{i:05d}.png" for i in range(0, n, step)]
+
+        def worker() -> None:
+            image = compose_strip_image(paths, w, STRIP_H)
+            if image is None or token != self._strip_token or cache.cancelled:
+                return
+            self._ui_call(lambda: self._apply_strip_image(image, token))
+
+        threading.Thread(target=worker, name="strip-compose", daemon=True).start()
+
+    def _apply_strip_image(self, image, token: int) -> None:
+        """主線程：把合成圖轉做 ``ImageTk.PhotoImage`` 並放上 strip。"""
+        if token != self._strip_token:
+            return
+        try:
+            from PIL import ImageTk
+            photo = ImageTk.PhotoImage(image, master=self._strip)
+        except Exception as exc:       # noqa: BLE001 — 缺 Pillow／TclError 都要有後路
+            LOGGER.warning("strip 合成圖轉換失敗：%s", exc)
+            return
+        self._strip_photo = photo
+        strip = self._strip
+        strip.delete("all")
+        strip.create_image(0, 0, image=photo, anchor="nw", tags=("strip-img",))
+        self._redraw_strip_playhead()
+
+    def _on_strip_configure(self, event) -> None:
+        """strip 闊度大變先重建（debounce），避免每次 resize 都合成一次。"""
+        if self._thumbs is None or self._thumbs.on_demand:
+            return
+        built = self._strip_built_w
+        if built and abs(event.width - built) < max(40, built * 0.15):
+            return
+        if self._strip_resize_after is not None:
             try:
-                photo = tk.PhotoImage(file=str(path))
-            except Exception:   # noqa: BLE001
-                continue
-            self._strip_photos.append(photo)
-            x = i / n * w
-            item = strip.create_image(x, STRIP_H // 2, image=photo, anchor="w")
-            self._strip_items.append(item)
-            strip.create_rectangle(x, 2, x + max(2, w / n), STRIP_H - 2,
-                                   outline=theme.BORDER)
-        if batch_end < limit:
-            self.after(24, lambda: self._build_strip(batch_end))
-        else:
-            self._redraw_strip_playhead()
+                self.after_cancel(self._strip_resize_after)
+            except (ValueError, tk.TclError):
+                pass
+        self._strip_resize_after = self.after(
+            250, lambda: self._build_strip(force=True))
 
     def _redraw_strip_playhead(self) -> None:
         strip = self._strip
@@ -728,7 +1158,7 @@ class PreviewPane(ttkb.Frame):
 
         ts = self._state.cursor_ms / 1000
         out = Path(tempfile.gettempdir()) / "karaoke_hd_current.png"
-        self._thumb_progress_var.set(f"抽取高清單幀 @ {ts:.1f}s …")
+        self._set_status(f"抽取高清單幀 @ {ts:.1f}s …")
 
         def worker() -> None:
             proc = subprocess.run(
@@ -736,7 +1166,7 @@ class PreviewPane(ttkb.Frame):
                  "-i", str(thumbs.video), "-frames:v", "1", "-q:v", "2", str(out)],
                 capture_output=True, text=True, encoding="utf-8", errors="replace")
             if proc.returncode != 0 or not out.is_file():
-                self._ui_call(lambda: self._thumb_progress_var.set("高清單幀抽取失敗"))
+                self._ui_call(lambda: self._set_status("高清單幀抽取失敗"))
                 return
             self._ui_call(lambda: self._show_hd_frame(out, ts))
 
@@ -759,9 +1189,9 @@ class PreviewPane(ttkb.Frame):
             canvas.create_rectangle(x0, y0, x0 + fw, y0 + fh, outline=theme.BORDER)
             if self._overlay_on:
                 self._draw_overlay(canvas, x0, y0, fw, fh)
-            self._thumb_progress_var.set(f"高清單幀 @ {ts:.1f}s")
+            self._set_status(f"高清單幀 @ {ts:.1f}s")
         except Exception as exc:   # noqa: BLE001
-            self._thumb_progress_var.set(f"高清單幀顯示失敗：{exc}")
+            self._set_status(f"高清單幀顯示失敗：{exc}")
         finally:
             try:
                 path.unlink(missing_ok=True)

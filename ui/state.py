@@ -27,6 +27,8 @@ class EditorState:
         self.dirty = False
         self.current_line_i = 0
         self.cursor_ms = 0
+        #: 播放狀態（由 AudioEngine poll 同步）；時間軸用佢決定播放頭線高度。
+        self.playing = False
         self.zoom_idx = 1
         #: 動態縮放層（開檔時 zoom_fit 會插入「成條片啱啱好塞滿畫布」嘅層級）
         self.zoom_levels: list[float] = list(ZOOM_LEVELS)

@@ -69,12 +69,23 @@ class ThumbCache:
         return sum(1 for _ in self.cache_dir.glob("*.png"))
 
     def frame_path(self, ms: int) -> Path | None:
-        """取某時間點嘅縮圖；快取冇就返 None（on_demand 模式會即場抽）。"""
+        """取某時間點嘅縮圖；快取冇就返 None（on_demand 模式會即場抽）。
+
+        ⚠️ on_demand 模式會**同步**跑 ffmpeg（實測 ~120ms）。主線程要用就
+        先用 :meth:`has_single` 探，冇就交 worker 呼叫本方法。
+        """
         idx = max(0, min(self.expected - 1, int(ms / 1000 * FPS)))
         if self.on_demand:
             return self._single.get(idx) or self._extract_single(idx)
         path = self.cache_dir / f"{idx:05d}.png"
         return path if path.is_file() else None
+
+    def has_single(self, idx: int) -> bool:
+        """on_demand 單幀快取係咪已經有貨（**唔會**觸發 ffmpeg）。"""
+        idx = max(0, min(self.expected - 1, int(idx)))
+        if self._single.get(idx) is not None:
+            return True
+        return (self.cache_dir / f"s{idx:05d}.png").is_file()
 
     # ------------------------------------------------------------------
     # 背景抽取（thread 呼叫）
