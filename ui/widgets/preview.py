@@ -6,6 +6,7 @@
 播放時跟音訊時間逐幀更新，唔係早年「每 0.5s 換一張縮圖」嘅粗略預覽。
 2fps ``ThumbCache`` 而家只負責 scrub strip 同失敗時嘅後備；strip 由 worker 用 PIL
 合成**一張**長條圖（A3），主線程只有一個 Canvas image item；「高清單幀」仍可手動抽。
+長片（>30 分鐘）嘅按需單幀抽取已搬去 worker（A4），等緊期間顯示上一幀。
 """
 
 from __future__ import annotations
@@ -152,6 +153,10 @@ class PreviewPane(ttkb.Frame):
         #: 原片真實尺寸（畫面比例用；ADR-046）。``None`` = 未 probe，退回 PlayRes。
         self._source_size: tuple[int, int] | None = None
         self._photo_cache: dict[int, tk.PhotoImage] = {}   # ThumbCache frame idx → PhotoImage（LRU 3）
+        # A4：on_demand 單幀抽取搬去 worker；等緊期間顯示上一幀。
+        self._thumb_token = 0                          # 換片 generation 守衛
+        self._single_pending: set[int] = set()         # 已派 worker 嘅 frame idx
+        self._last_thumb_photo: tk.PhotoImage | None = None   # 重啟期間嘅替代畫面
         # 方案 A / M1：連續解碼嘅 raw frame（30fps），同 2fps strip 分開。
         self._frames = None
         self._frame_photo_cache: dict[int, tk.PhotoImage] = {}  # FrameSource idx → PhotoImage（LRU 3）
@@ -353,24 +358,89 @@ class PreviewPane(ttkb.Frame):
     # ------------------------------------------------------------------
 
     def _thumb_photo(self, idx: int, target_w: float):
-        """2fps 縮圖後備路徑（M1 保留 App 功能用）。"""
+        """2fps 縮圖後備路徑（M1 保留 App 功能用）。
+
+        A4：on_demand（>30 分鐘長片）嘅單幀抽取實測 ~120ms，唔可以喺主線程
+        同步跑。快取冇貨就派 worker 抽，並即刻返**上一幀**——畫面唔會 freeze，
+        抽好之後再由 :meth:`_on_single_ready` 補上。
+        """
         if self._thumbs is None:
             return None
         photo = self._photo_cache.get(idx)
         if photo is not None:
             return photo
-        path = self._thumbs.frame_path(idx * 1000 // self._thumbs.FPS)
+        thumbs = self._thumbs
+        if thumbs.on_demand and not thumbs.has_single(idx):
+            self._request_single(idx, thumbs)
+            return self._last_thumb_photo
+        return self._load_thumb_photo(thumbs, idx, idx * 1000 // thumbs.FPS, target_w)
+
+    def _load_thumb_photo(self, thumbs, idx: int, ms: int, target_w: float):
+        """主線程由 PNG 建 ``PhotoImage``（Tk 唔俾 worker thread 碰）。
+
+        on_demand 模式加多一層保險：快取突然冇貨（例如被清）都唔好喺主線程
+        觸發 ffmpeg，寧願繼續顯示上一幀。
+        """
+        photo = self._photo_cache.get(idx)
+        if photo is not None:
+            return photo
+        if thumbs.on_demand and not thumbs.has_single(idx):
+            return self._last_thumb_photo
+        path = thumbs.frame_path(ms)
         if path is None or not Path(path).is_file():
-            return None
+            return self._last_thumb_photo
         try:
             photo = self._fit_photo(tk.PhotoImage(file=str(path)), target_w)
-            self._photo_cache[idx] = photo
-            while len(self._photo_cache) > 3:
-                self._photo_cache.pop(next(iter(self._photo_cache)))
-            return photo
-        except Exception as exc:  # noqa: BLE001
+        except Exception as exc:   # noqa: BLE001
             LOGGER.warning("縮圖載入失敗：%s", exc)
-            return None
+            return self._last_thumb_photo
+        self._photo_cache[idx] = photo
+        while len(self._photo_cache) > 3:
+            self._photo_cache.pop(next(iter(self._photo_cache)))
+        self._last_thumb_photo = photo
+        return photo
+
+    def _request_single(self, idx: int, thumbs) -> None:
+        """派 worker 抽 on_demand 單幀；同一 idx 只派一次。
+
+        拖曳 scrub 時游標會快速跳過好多 idx，所以最多容許兩個未完成請求，
+        其餘繼續顯示上一幀——寧願畫面停一停，都好過一次開幾十個 ffmpeg。
+        """
+        if idx in self._single_pending or len(self._single_pending) >= 2:
+            return
+        self._single_pending.add(idx)
+        token = self._thumb_token
+        ms = idx * 1000 // thumbs.FPS
+
+        def worker() -> None:
+            try:
+                path = thumbs.frame_path(ms)
+            except Exception as exc:   # noqa: BLE001
+                LOGGER.warning("按需抽單幀失敗：%s", exc)
+                path = None
+            self._ui_call(
+                lambda: self._on_single_ready(idx, path, token, thumbs))
+
+        threading.Thread(target=worker, name="thumb-single", daemon=True).start()
+
+    def _on_single_ready(self, idx: int, path, token: int, thumbs) -> None:
+        """worker 抽完：先過作廢守衛，仲需要呢幀才重畫。"""
+        self._single_pending.discard(idx)
+        if token != self._thumb_token or thumbs is not self._thumbs:
+            return
+        if path is None or not Path(path).is_file():
+            return
+        if self._needed_thumb_idx() != idx:
+            return          # 游標已走遠；檔案留在快取，下次真正需要時直接用
+        self._redraw_video(reason="cursor")
+
+    def _needed_thumb_idx(self) -> int:
+        """目前游標對應嘅 thumb frame idx（``-1`` = 冇縮圖來源）。"""
+        thumbs = self._thumbs
+        if thumbs is None:
+            return -1
+        return max(0, min(thumbs.expected - 1,
+                          int(self._state.cursor_ms / 1000 * thumbs.FPS)))
 
     def _current_photo(self, target_w: float):
         """優先 raw frame，失敗回落 2fps 縮圖。"""
@@ -703,6 +773,13 @@ class PreviewPane(ttkb.Frame):
             LOGGER.debug("已叫停上一條縮圖抽取")
         self._thumbs_task = None
         self._thumbs = None
+        # A4：換片要作廢仲跑緊嘅單幀 worker，否則舊片縮圖可能補上畫面。
+        self._thumb_token = getattr(self, "_thumb_token", 0) + 1
+        self._single_pending = set()
+        self._last_thumb_photo = None
+        photo_cache = getattr(self, "_photo_cache", None)
+        if photo_cache is not None:
+            photo_cache.clear()
         # 清走上一條片嘅 strip，並作廢仲跑緊嘅合成 worker，避免換片後
         # 短暫見到舊片縮圖。
         self._strip_token = getattr(self, "_strip_token", 0) + 1
