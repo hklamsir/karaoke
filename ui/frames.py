@@ -31,6 +31,10 @@ DEFAULT_WINDOW_S = 5.0
 TOLERANCE_FRAMES = 2
 #: seek 重啟最短間隔，避免解碼落後時每個 cursor tick 都重開 pipe（thrash）。
 RESTART_MIN_S = 0.3
+#: 連續解碼錯誤上限：超過就判死（``running=False``），等 preview 回落 2fps 縮圖。
+#: 冇呢個嘅話，永久壞檔會以 RESTART_MIN_S 節流嘅節奏永遠 spawn ffmpeg
+#: （~3 次/秒），畫面黑屏但行程照樣開process。
+MAX_DECODE_ERRORS = 3
 
 
 @dataclass(frozen=True)
@@ -159,6 +163,8 @@ class FrameSource:
         self._running = False
         self.restart_count = 0
         self._last_restart_at = 0.0
+        #: 連續解碼錯誤數；成功解出一幀就清零（跨 restart 累計）。
+        self._decode_errors = 0
 
     # ------------------------------------------------------------------
     # 生命週期
@@ -303,9 +309,15 @@ class FrameSource:
                     self._ring.append(Frame(idx, self.width, self.height, bytes(buf)))
                     self._last_idx = idx
                     local += 1
-        except (OSError, ValueError) as exc:
+                    self._decode_errors = 0      # 有真幀 → 之前嘅錯誤算暫時性
+        except (OSError, ValueError, RuntimeError) as exc:
             with self._lock:
                 self._error = f"{type(exc).__name__}: {exc}"
+                self._decode_errors += 1
+                if self._decode_errors >= MAX_DECODE_ERRORS:
+                    # 永久壞檔（spawn 成功但立刻又錯）：判死，等 preview 回落
+                    # 2fps 縮圖，唔好以 ~3 次/秒永遠 spawn ffmpeg。
+                    self._running = False
         finally:
             if proc.poll() is None:
                 proc.terminate()
@@ -313,6 +325,11 @@ class FrameSource:
                     proc.wait(timeout=2)
                 except subprocess.TimeoutExpired:
                     proc.kill()
+            if proc.stdout is not None:
+                try:
+                    proc.stdout.close()          # pipe handle 唔好等 GC
+                except OSError:
+                    pass
 
     # ------------------------------------------------------------------
     # 取幀

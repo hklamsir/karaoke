@@ -39,6 +39,10 @@ class _FakeStdout:
         self._off += len(chunk)
         return chunk
 
+    def close(self) -> None:
+        """對齊真實 ``proc.stdout`` 介面（`_read_loop` finally 會呼叫）。"""
+        self.closed = True
+
 
 class _FakeProc:
     def __init__(self, count: int, *, gate: threading.Event | None = None) -> None:
