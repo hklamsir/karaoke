@@ -4,13 +4,15 @@
 三部分：所選成品比例的影片畫面框（ADR-051，+字幕疊圖）｜當前字幕卡｜2fps scrub strip。
 **大畫面（方案 A / M1+M2）**：ffmpeg rawvideo pipe → 30fps frame ring → retained Canvas item；
 播放時跟音訊時間逐幀更新，唔係早年「每 0.5s 換一張縮圖」嘅粗略預覽。
-2fps ``ThumbCache`` 而家只負責 scrub strip 同失敗時嘅後備；「高清單幀」仍可手動抽。
+2fps ``ThumbCache`` 而家只負責 scrub strip 同失敗時嘅後備；strip 由 worker 用 PIL
+合成**一張**長條圖（A3），主線程只有一個 Canvas image item；「高清單幀」仍可手動抽。
 """
 
 from __future__ import annotations
 
 import logging
 import subprocess
+import threading
 import time
 import tkinter as tk
 from collections import deque
@@ -26,6 +28,63 @@ from .overlay import (OVERLAY_TAG, draw_overlay, overlay_state_key,
 LOGGER = logging.getLogger("karaoke.ui.preview")
 
 STRIP_H = 40
+#: A3：strip 每格最少闊度（px）；太薄會變色條，睇唔出場景。
+STRIP_MIN_CELL_W = 20
+#: A3：最多合成幾多格，防止超長片把一張圖撐到幾萬 px。
+STRIP_MAX_CELLS = 120
+
+
+def compose_strip_image(paths: list[Path], width: int,
+                        height: int = STRIP_H):
+    """把抽稀縮圖併成一張長條（worker thread 用）。
+
+    A3 目的：舊版每個縮圖係一個 Canvas image item + 一個邊框 item，
+    500 張片就有 1000+ item，載入要分 13 批、每批 freeze UI 24ms；
+    合成單圖之後主線程只需要一個 ``ImageTk.PhotoImage``。
+
+    Args:
+        paths: 已抽稀嘅縮圖 PNG 路徑（可以包含唔存在／壞檔）。
+        width: 目標長條闊度（等於 strip 畫布闊度）；每格按比例分配。
+        height: 長條高度（預設 ``STRIP_H``）。
+
+    Returns:
+        PIL ``Image``；冇可用縮圖／缺 Pillow 就返 ``None``。
+    """
+    try:
+        from PIL import Image, ImageDraw
+    except ImportError:                      # 缺 Pillow：caller 靜靜回落
+        return None
+    images = []
+    for path in paths:
+        try:
+            with Image.open(path) as im:
+                im.load()
+                images.append(im.convert("RGB"))
+        except (OSError, ValueError):
+            continue
+    if not images or width <= 0 or height <= 0:
+        return None
+    n = len(images)
+    out = Image.new("RGB", (max(n, width), height), "#101010")
+    draw = ImageDraw.Draw(out)
+    for k, im in enumerate(images):
+        x0 = round(k * width / n)
+        x1 = max(x0 + 1, round((k + 1) * width / n))
+        cell_w = x1 - x0
+        iw, ih = im.size
+        target = cell_w / height
+        # 置中裁切再縮放，避免 16:9 縮圖被硬拉變形
+        if iw / ih > target:
+            crop_w = max(1, int(ih * target))
+            left = (iw - crop_w) // 2
+            im = im.crop((left, 0, left + crop_w, ih))
+        else:
+            crop_h = max(1, int(iw / target))
+            top = (ih - crop_h) // 2
+            im = im.crop((0, top, iw, top + crop_h))
+        out.paste(im.resize((cell_w, height), Image.Resampling.BILINEAR), (x0, 0))
+        draw.line([(x0, 0), (x0, height)], fill="#2a2a2a")
+    return out
 
 #: ADR-032：預覽解析度（"auto" = 跟 timings.json 的 PlayRes，即輸出影片的真實解析度）
 RES_PRESETS: list[tuple[str, str]] = [
@@ -109,9 +168,12 @@ class PreviewPane(ttkb.Frame):
         self._last_fps_at = 0.0
         self._fps_text = ""
         self._status_base = ""
-        self._strip_photos: list[tk.PhotoImage] = []
-        self._strip_items: list[int] = []
+        # A3：strip 合成單圖（舊版逐張 PhotoImage 保留欄位做相容，唔再填充）
+        self._strip_photo: tk.PhotoImage | None = None
+        self._strip_token = 0                          # worker generation 守衛
         self._strip_built_for: tuple | None = None     # (video_key, n_expected) 防重複建
+        self._strip_built_w = 0
+        self._strip_resize_after: str | None = None
         self._overlay_on = True
         self._thumb_progress_var = tk.StringVar(value="")
         self._progress: ttkb.Progressbar | None = None
@@ -150,6 +212,7 @@ class PreviewPane(ttkb.Frame):
         self._strip.pack(fill="x", padx=2, pady=(2, 2))
         self._strip.bind("<Button-1>", self._on_strip_click)
         self._strip.bind("<B1-Motion>", self._on_strip_click)
+        self._strip.bind("<Configure>", self._on_strip_configure)
 
         # --- 進度 / 狀態行（含 ADR-032 解析度與縮放）---
         row = ttkb.Frame(self, bootstyle="light")
@@ -640,6 +703,15 @@ class PreviewPane(ttkb.Frame):
             LOGGER.debug("已叫停上一條縮圖抽取")
         self._thumbs_task = None
         self._thumbs = None
+        # 清走上一條片嘅 strip，並作廢仲跑緊嘅合成 worker，避免換片後
+        # 短暫見到舊片縮圖。
+        self._strip_token = getattr(self, "_strip_token", 0) + 1
+        self._strip_photo = None
+        self._strip_built_for = None
+        self._strip_built_w = 0
+        strip = getattr(self, "_strip", None)
+        if strip is not None:
+            strip.delete("all")
         set_status = getattr(self, "_set_status", self._thumb_progress_var.set)
         set_status("")
         if video is None or not video.is_file():
@@ -883,51 +955,79 @@ class PreviewPane(ttkb.Frame):
     # scrub strip
     # ------------------------------------------------------------------
 
-    def _build_strip(self, start_i: int = 0) -> None:
-        """建 scrub strip。**增量分批**（每批 40 張，after 排程）——同步載幾百張
-        PNG 會 freeze UI（實測 542 張卡死）。長片 on-demand 模式只畫空條 + 播放頭。
+    def _build_strip(self, *, force: bool = False) -> None:
+        """建 scrub strip（A3：worker 合成一張長條圖，主線程只有一個 image item）。
+
+        舊版逐張載入 500+ 個 ``tk.PhotoImage`` + 邊框 rectangle，要分 13 批
+        ``after(24)`` 逐批畫；換片／縮放時成個 UI 會 freeze。合成單圖後
+        主線程只做一次 ``ImageTk.PhotoImage``。
+
+        長片 on-demand 模式（>30 分鐘）行為不變：只畫空條 + 播放頭。
         """
         strip = self._strip
         if self._thumbs is None:
             return
         key = (str(self._thumbs.video), self._thumbs.expected)
-        if start_i == 0:
-            if self._strip_built_for == key and self._strip_items:
-                return   # 已建過同一條片，唔好重建
-            strip.delete("all")
-            self._strip_photos.clear()
-            self._strip_items.clear()
-            self._strip_built_for = key
-        w = max(strip.winfo_width(), 100)
-        n = self._thumbs.expected
+        raw_w = strip.winfo_width()
+        if raw_w < 80 and not force:
+            return                      # 版面未 realized，等 <Configure>／thumbs ready 再建
+        w = max(raw_w, 100)
+        if (not force and self._strip_built_for == key
+                and self._strip_photo is not None and self._strip_built_w == w):
+            return   # 已用同一條片、同一闊度建過，唔好重建
+        self._strip_built_for = key
+        self._strip_built_w = w
+        self._strip_token += 1          # 作廢任何仲跑緊嘅舊 worker
+        token = self._strip_token
+        strip.delete("all")
+        self._strip_photo = None
         if self._thumbs.on_demand:
             self._redraw_strip_playhead()
             return
-        # 抽稀：strip 每格起碼 ~10px，唔使 1:1 載全部縮圖
-        target_thumbs = max(1, w // 10)
-        step = max(1, -(-n // target_thumbs))
-        limit = n
-        batch_end = min(limit, start_i + 40)
-        for i in range(start_i, batch_end):
-            if i % step:
-                continue
-            path = self._thumbs.cache_dir / f"{i:05d}.png"
-            if not path.is_file():
-                continue
+        cache = self._thumbs
+        n = cache.expected
+        target_cells = max(1, min(STRIP_MAX_CELLS, w // STRIP_MIN_CELL_W))
+        step = max(1, -(-n // target_cells))
+        paths = [cache.cache_dir / f"{i:05d}.png" for i in range(0, n, step)]
+
+        def worker() -> None:
+            image = compose_strip_image(paths, w, STRIP_H)
+            if image is None or token != self._strip_token or cache.cancelled:
+                return
+            self._ui_call(lambda: self._apply_strip_image(image, token))
+
+        threading.Thread(target=worker, name="strip-compose", daemon=True).start()
+
+    def _apply_strip_image(self, image, token: int) -> None:
+        """主線程：把合成圖轉做 ``ImageTk.PhotoImage`` 並放上 strip。"""
+        if token != self._strip_token:
+            return
+        try:
+            from PIL import ImageTk
+            photo = ImageTk.PhotoImage(image, master=self._strip)
+        except Exception as exc:       # noqa: BLE001 — 缺 Pillow／TclError 都要有後路
+            LOGGER.warning("strip 合成圖轉換失敗：%s", exc)
+            return
+        self._strip_photo = photo
+        strip = self._strip
+        strip.delete("all")
+        strip.create_image(0, 0, image=photo, anchor="nw", tags=("strip-img",))
+        self._redraw_strip_playhead()
+
+    def _on_strip_configure(self, event) -> None:
+        """strip 闊度大變先重建（debounce），避免每次 resize 都合成一次。"""
+        if self._thumbs is None or self._thumbs.on_demand:
+            return
+        built = self._strip_built_w
+        if built and abs(event.width - built) < max(40, built * 0.15):
+            return
+        if self._strip_resize_after is not None:
             try:
-                photo = tk.PhotoImage(file=str(path))
-            except Exception:   # noqa: BLE001
-                continue
-            self._strip_photos.append(photo)
-            x = i / n * w
-            item = strip.create_image(x, STRIP_H // 2, image=photo, anchor="w")
-            self._strip_items.append(item)
-            strip.create_rectangle(x, 2, x + max(2, w / n), STRIP_H - 2,
-                                   outline=theme.BORDER)
-        if batch_end < limit:
-            self.after(24, lambda: self._build_strip(batch_end))
-        else:
-            self._redraw_strip_playhead()
+                self.after_cancel(self._strip_resize_after)
+            except (ValueError, tk.TclError):
+                pass
+        self._strip_resize_after = self.after(
+            250, lambda: self._build_strip(force=True))
 
     def _redraw_strip_playhead(self) -> None:
         strip = self._strip
