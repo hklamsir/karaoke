@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""frames — 連續解碼影片幀到 bounded ring（方案 A / M1，ADR 待補）。
+"""frames — 連續解碼影片幀到 bounded ring（方案 A / M1，ADR-053）。
 
 設計目標：取代「2fps PNG 寫碟 → 播放時逐張讀入」嘅舊路徑，改成
 ``ffmpeg -f rawvideo -pix_fmt rgb24 pipe:1`` 連續解碼，worker thread 只負責
