@@ -2,6 +2,7 @@
 ttkbootstrap>=1.10.1     # 三套 UI 主題（litera / darkly / superhero，純 ttk 生態）
 numpy>=1.26.0            # WAV peak 提取畫波形
 pygame>=2.5.0            # 音訊播放 + 游標同步（缺則降級靜音模式）
+pillow>=13.0.0           # 方案 A：raw frame → ImageTk.PhotoImage（之前只靠傳遞依賴）
 
 # 可選：tkinterdnd2（拖放檔案入主頁；裝咗先開拖放）
 # tkinterdnd2>=0.4.0

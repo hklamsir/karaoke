@@ -88,7 +88,10 @@ class PreviewPane(ttkb.Frame):
         self._photo: tk.PhotoImage | None = None       # 防 GC（Tk image 唔自動回收）
         #: 原片真實尺寸（畫面比例用；ADR-046）。``None`` = 未 probe，退回 PlayRes。
         self._source_size: tuple[int, int] | None = None
-        self._photo_cache: dict[int, tk.PhotoImage] = {}   # frame idx → PhotoImage（LRU 3）
+        self._photo_cache: dict[int, tk.PhotoImage] = {}   # ThumbCache frame idx → PhotoImage（LRU 3）
+        # 方案 A / M1：連續解碼嘅 raw frame（30fps），同 2fps strip 分開。
+        self._frames = None
+        self._frame_photo_cache: dict[int, tk.PhotoImage] = {}  # FrameSource idx → PhotoImage（LRU 3）
         self._strip_photos: list[tk.PhotoImage] = []
         self._strip_items: list[int] = []
         self._strip_built_for: tuple | None = None     # (video_key, n_expected) 防重複建
@@ -176,6 +179,8 @@ class PreviewPane(ttkb.Frame):
                     command=self._open_external_player).pack(side="right")
 
         state.add_observer(self._on_state_change)
+        # 關窗／拆頁要 terminated ffmpeg，唔好留孤兒 process。
+        self.bind("<Destroy>", lambda _e: self._stop_frames())
 
     # ------------------------------------------------------------------
     # 對外
@@ -197,6 +202,66 @@ class PreviewPane(ttkb.Frame):
     def _ui_call(self, fn) -> None:
         """由 worker thread 排 callback 落主線程（冇 mainloop／已關窗就放棄）。"""
         ui_call(self, fn)
+
+    # ------------------------------------------------------------------
+    # 方案 A / M1：連續解碼 raw frame（失敗回落 ThumbCache）
+    # ------------------------------------------------------------------
+
+    def _stop_frames(self) -> None:
+        """叫停 raw frame reader；用 getattr 兼容只实现部分介面的測試 stub。"""
+        frames = getattr(self, "_frames", None)
+        if frames is not None:
+            frames.stop()
+        self._frames = None
+        cache = getattr(self, "_frame_photo_cache", None)
+        if cache is not None:
+            cache.clear()
+
+    def _start_frames(self, video: Path, ffmpeg: str, duration_ms: int) -> None:
+        """啟動 FrameSource；設定旗標或啟動失敗就靜靜回落 2fps 路徑。"""
+        from .. import settings as ui_settings
+        if not ui_settings.load().get("preview_frames", True):
+            return
+        try:
+            from ..frames import FrameSource
+        except ImportError as exc:                  # 缺依賴唔好令預覽整個死掉
+            LOGGER.warning("FrameSource 不可用，回落縮圖：%s", exc)
+            return
+        source = FrameSource(video, ffmpeg, duration_ms=duration_ms)
+        if source.start():
+            self._frames = source
+        else:
+            LOGGER.warning("raw frame 啟動失敗，回落縮圖：%s", source.error)
+
+    def _frame_photo(self, frame, target_w: float):
+        """主 thread 先好生 ``ImageTk.PhotoImage``；Tk 唔俾 worker thread 碰。
+
+        Args:
+            frame: :class:`ui.frames.Frame`（worker 只生 bytes）。
+            target_w: 畫面目標闊度（px）。
+
+        Returns:
+            PhotoImage；無 Pillow 或轉換失敗返 ``None``（caller 回落縮圖）。
+        """
+        idx = frame.idx
+        photo = self._frame_photo_cache.get(idx)
+        if photo is not None:
+            return photo
+        try:
+            from PIL import Image, ImageTk
+            tw = max(1, min(1600, int(round(target_w))))
+            th = max(1, int(round(frame.height * tw / frame.width)))
+            image = Image.frombytes("RGB", (frame.width, frame.height), frame.data)
+            if (tw, th) != image.size:
+                image = image.resize((tw, th), Image.Resampling.BILINEAR)
+            photo = ImageTk.PhotoImage(image)
+        except Exception as exc:  # noqa: BLE001 — 缺 Pillow / TclError 都要有後路
+            LOGGER.warning("raw frame 轉 PhotoImage 失敗：%s", exc)
+            return None
+        self._frame_photo_cache[idx] = photo
+        while len(self._frame_photo_cache) > 3:
+            self._frame_photo_cache.pop(next(iter(self._frame_photo_cache)))
+        return photo
 
     def _pick_source_video(self) -> None:
         """換「最終要燒錄」原片（寫入 timings.json 的 ``source.video``）。"""
@@ -272,6 +337,7 @@ class PreviewPane(ttkb.Frame):
         self._source_size = size
         # 原片尺寸變 → contain 後畫面闊度（vw）亦變，舊縮圖快取比例唔再啱用
         self._photo_cache.clear()
+        self._frame_photo_cache.clear()
         self._redraw_video()
 
     def _frame_geometry(self, w: float, h: float) -> tuple[float, float, float, float, float]:
@@ -351,6 +417,7 @@ class PreviewPane(ttkb.Frame):
         ui_settings.save(data)
         self._sync_play_res(mode)
         self._photo_cache.clear()      # 舊尺寸的縮圖快取唔可以重用
+        self._frame_photo_cache.clear()
         self._redraw_video()
 
     def _sync_play_res(self, mode: str) -> None:
@@ -444,7 +511,14 @@ class PreviewPane(ttkb.Frame):
         return True
 
     def start_thumbs(self, video: Path | None, ffmpeg: str, ffprobe: str) -> None:
-        """開檔 / 原片指定後啟動縮圖抽取（背景 thread；§6.7.4）。"""
+        """開檔 / 原片指定後啟動縮圖抽取（背景 thread；§6.7.4）。
+
+        方案 A / M1：同時啟動 raw frame reader 做**大畫面**；strip 仍用
+        ThumbCache，兩條路徑互不影響。任何一條失敗都唔會拖累另一條。
+        """
+        stopper = getattr(self, "_stop_frames", None)
+        if callable(stopper):
+            stopper()
         # 換片：叫停上一條抽取 thread（§2.3 —— ThumbCache.cancelled 以前
         # 寫好檢查邏輯但全 codebase 冇一處設 True，是死代碼）。
         task = self._thumbs_task
@@ -460,6 +534,9 @@ class PreviewPane(ttkb.Frame):
         from ..thumbs import ThumbCache
         cache = ThumbCache(video, ffmpeg, ffprobe)
         self._thumbs_task = cache
+        # 大畫面改食 raw frame；duration 直接 reuse ThumbCache 已 probe 嘅值。
+        if ffmpeg:
+            self._start_frames(video, ffmpeg, cache.duration_ms)
 
         def on_progress(done: int, total: int) -> None:
             # 換片後舊任務仍可能報進度 —— 只認目前這一條（UI-S1）
@@ -491,7 +568,8 @@ class PreviewPane(ttkb.Frame):
         self._thumbs = cache
         self._thumb_progress_var.set(
             f"縮圖快取 {cache.count_files()} 張" +
-            ("（長片：按需抽）" if cache.on_demand else ""))
+            ("（長片：按需抽）" if cache.on_demand else "") +
+            (" · 實時幀" if getattr(self, "_frames", None) is not None else ""))
         self._build_strip()
         self._redraw_video()
 
@@ -577,7 +655,14 @@ class PreviewPane(ttkb.Frame):
         canvas.create_rectangle(x0, y0, x0 + fw, y0 + fh, fill="#000000", outline="")
 
         self._photo = None
-        if self._thumbs is not None:
+        photo = None
+        # M1：優先食 raw frame；未解到／轉換失敗就回落 2fps 縮圖。
+        frames = getattr(self, "_frames", None)
+        if frames is not None and frames.running:
+            frame = frames.frame_at(self._state.cursor_ms)
+            if frame is not None:
+                photo = self._frame_photo(frame, vw)
+        if photo is None and self._thumbs is not None:
             idx = max(0, min(self._thumbs.expected - 1,
                              int(self._state.cursor_ms / 1000 * self._thumbs.FPS)))
             # ⚠️ 播放時 notify("cursor") 每 30ms 一次 —— 唔可以每次重新載入 PNG
@@ -593,10 +678,10 @@ class PreviewPane(ttkb.Frame):
                             self._photo_cache.pop(next(iter(self._photo_cache)))
                     except Exception as exc:   # noqa: BLE001
                         LOGGER.warning("縮圖載入失敗：%s", exc)
-            if photo is not None:
-                self._photo = photo
-                canvas.create_image(vx, vy, image=photo, anchor="nw")
-        else:
+        if photo is not None:
+            self._photo = photo
+            canvas.create_image(vx, vy, image=photo, anchor="nw")
+        elif self._thumbs is None:
             canvas.create_text(x0 + fw / 2, y0 + fh / 2, text="冇預覽畫面",
                                fill=theme.FG_DIM, font=(theme.ui_font_family(), 11))
         canvas.create_rectangle(x0, y0, x0 + fw, y0 + fh, outline=theme.BORDER)
