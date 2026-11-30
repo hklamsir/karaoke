@@ -721,7 +721,15 @@ class EditorPage(ttkb.Frame):
             # 鏈條到此結束：唔重排，但**必須**清旗標，否則之後永遠唔會再啟動
             self._polling = False
             return
-        if engine.playing:
+        playing = bool(engine.playing)
+        if playing != getattr(self._state, "playing", False):
+            self._state.playing = playing
+            # 播放頭高度跟狀態轉變：播放時刻度短線，停播回復全高線。
+            # 只通知時間軸一次，唔經 state.notify() 免得其他 observer 全量重畫。
+            timeline = getattr(self, "_timeline", None)
+            if timeline is not None and hasattr(timeline, "refresh_playhead_height"):
+                timeline.refresh_playhead_height()
+        if playing:
             self._state.set_cursor(engine.position_ms())
             if self._play_btn["text"] != "⏸":
                 self._play_btn.configure(text="⏸")

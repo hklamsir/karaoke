@@ -719,8 +719,11 @@ class PreviewPane(ttkb.Frame):
         # PNG 而 freeze UI（實測 542 張）；行編輯唔影響 strip 內容
         if reason == "load":
             self._build_strip()
-        if reason == "cursor":
+        if reason in ("cursor", "follow"):
             # 只換 background 上嘅 image + 逐字顏色；其餘事件先重建。
+            # "follow"（換行）以前行全量重畫，實測每次 ~350ms Tk 卡頓，
+            # 把 25fps 間歇拖到 14-17fps；疊圖 key 本身已經包住可見行，
+            # 快路徑會自己局部重建疊圖，所以跟 "cursor" 同一條路就夠。
             # 用 instance flag 而唔係 kwarg，留返舊測試無參數 monkeypatch 嘅相容性。
             self._redraw_reason = "cursor"
             try:
