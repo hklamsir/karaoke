@@ -156,7 +156,6 @@ class TimelineCanvas(tk.Canvas):
         self._redraw_pending = False
         self._peaks = None            # np.ndarray（commit 6 波形）
         self._peaks_duration_ms = 0
-
         state.add_observer(self._on_state_change)
         self.bind("<Configure>", lambda _e: self._request_redraw())
         self.bind("<Button-1>", self._on_press)
@@ -190,15 +189,20 @@ class TimelineCanvas(tk.Canvas):
         self._request_redraw()
 
     def _move_playhead(self) -> None:
-        """只移動播放頭（``cursor`` 專用快路徑）；出畫或未畫過就退回全量重繪。"""
+        """只移動播放頭（``cursor`` 專用快路徑）；出畫或未畫過就退回全量重繪。
+
+        ⚠️ 全高線由 y=0 到 y=h 會 invalidate 成個 284-item canvas，可見視窗
+        實測每 tick ~200ms，直接把 30fps 預覽拖到 5fps。改動**只限刻度區**
+        (RULER_H+2 px) 嘅短線 + 小三角，成本極低；完整位置仍由概覽窗顯示。
+        """
         st = self._state
         w = max(self.winfo_width(), 400)
         cx = (st.cursor_ms - st.view_start_ms) * st.px_per_ms
-        if not (0 <= cx <= w) or not self.find_withtag("playhead_line"):
+        if not (0 <= cx <= w) or not self.find_withtag("playhead_head"):
             self._request_redraw()
             return
-        h = self.winfo_height() - OVERVIEW_H
-        self.coords("playhead_line", cx, 0, cx, h)
+        short = RULER_H + 2
+        self.coords("playhead_line", cx, 0, cx, short)
         self.coords("playhead_head", cx - 4, 0, cx + 4, 0, cx, 6)
 
     def _scroll_to_line(self, line_i: int) -> None:
@@ -366,9 +370,9 @@ class TimelineCanvas(tk.Canvas):
         # --- 播放頭 ---
         cx = (st.cursor_ms - view) * ppm
         if 0 <= cx <= w:
-            # tag 化：cursor 更新時只 coords() 移動，唔重建整個畫布（UI-S10）
-            self.create_line(cx, 0, cx, self.winfo_height() - OVERVIEW_H,
-                             fill=theme.ACCENT, width=2, tags=("playhead_line",))
+            # 只畫刻度區短線：全高線每次 coords() 會重畫成個 canvas（M2 fix）。
+            self.create_line(cx, 0, cx, RULER_H + 2, fill=theme.ACCENT,
+                             width=2, tags=("playhead_line",))
             self.create_polygon(cx - 4, 0, cx + 4, 0, cx, 6, fill=theme.ACCENT,
                                 outline="", tags=("playhead_head",))
 
