@@ -2,7 +2,7 @@
 """preview — 大 preview 窗（計劃書 §6.7；版面依據 02_編輯器.html）。
 
 三部分：所選成品比例的影片畫面框（ADR-051，+字幕疊圖）｜當前字幕卡｜2fps scrub strip。
-**大畫面（方案 A / M1+M2）**：ffmpeg rawvideo pipe → 30fps frame ring → retained Canvas item；
+**大畫面（方案 A / M1+M2）**：ffmpeg rawvideo pipe → 跟原片幀率的 frame ring → retained Canvas item；
 播放時跟音訊時間逐幀更新，唔係早年「每 0.5s 換一張縮圖」嘅粗略預覽。
 2fps ``ThumbCache`` 而家只負責 scrub strip 同失敗時嘅後備；strip 由 worker 用 PIL
 合成**一張**長條圖（A3），主線程只有一個 Canvas image item；「高清單幀」仍可手動抽。
@@ -157,7 +157,7 @@ class PreviewPane(ttkb.Frame):
         self._thumb_token = 0                          # 換片 generation 守衛
         self._single_pending: set[int] = set()         # 已派 worker 嘅 frame idx
         self._last_thumb_photo: tk.PhotoImage | None = None   # 重啟期間嘅替代畫面
-        # 方案 A / M1：連續解碼嘅 raw frame（30fps），同 2fps strip 分開。
+        # 方案 A / M1：連續解碼嘅 raw frame（幀率跟原片），同 2fps strip 分開。
         self._frames = None
         self._frame_photo_cache: dict[int, tk.PhotoImage] = {}  # FrameSource idx → PhotoImage（LRU 3）
         # M2：retained canvas items + cursor 快路徑守衛

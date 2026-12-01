@@ -208,9 +208,9 @@ main.py    run_ui.bat    requirements.txt    requirements-ui.txt    ui\    asset
 
 | 位置 | 睇法 |
 |---|---|
-| 啟動視窗 | `run_ui.bat` 第一行：`Karaoke AI Subtitler   v1.1.2` |
-| 介面 | 視窗標題列：`Karaoke AI Subtitler - Designed by Lamsir  (v1.1.2)` |
-| 命令列 | `.venv-ui\Scripts\python.exe main.py --version` → `main.py 1.1.2` |
+| 啟動視窗 | `run_ui.bat` 第一行：`Karaoke AI Subtitler   v1.2.0` |
+| 介面 | 視窗標題列：`Karaoke AI Subtitler - Designed by Lamsir  (v1.2.0)` |
+| 命令列 | `.venv-ui\Scripts\python.exe main.py --version` → `main.py 1.2.0` |
 
 （以上數字取自根目錄 `VERSION`；升版後請同步替換。）
 
@@ -323,8 +323,8 @@ karaoke-vX.Y.Z/
 
 實測（v1.0.6，2026-11-09，雙行歌詞／進度條／對齊與字型）：**71 個檔案、原始 0.89 MB、zip 0.37 MB**；
 解壓到空目錄（無 `_smoke/`）直接跑 `pytest -m "not slow"` → **184 passed**，與 repo 內一致。
-現行版本（v1.1.2，2026-11-24）：**86 個檔案、原始 1.22 MB、zip 0.49 MB**；
-`pytest -m "not slow"` → **368 passed**（repo 全套 379 passed），與 v1.1.2 release notes 一致。
+現行版本（v1.2.0，2026-11-30）：**97 個檔案、原始 1.35 MB、zip 0.53 MB**；
+`pytest -m "not slow"` → **415 passed**（repo 全套 426 passed），與 v1.2.0 release notes 一致。
 
 > ⚠️ 每次改動 `tests/` 或新增根目錄模組後，這個數字都會變。出包前必須重新實測
 > （`tools.build_release.collect()` 可直接數檔數），**唔好照抄上一版**。
@@ -342,7 +342,7 @@ karaoke-vX.Y.Z/
   run_tests.bat -m "not slow"   快速回歸（約 10 秒）
   ```
 
-  判準是 **exit code 0**。現時 **368 條全綠、0 xfail**（快速回歸，另 11 條標記 `slow` 的整合測試要真實 ffmpeg；repo 全套 379 條）；
+  判準是 **exit code 0**。現時 **415 條全綠、0 xfail**（快速回歸，另 11 條標記 `slow` 的整合測試要真實 ffmpeg；repo 全套 426 條）；
   需要真實 ffmpeg 的整合測試在無 ffmpeg 的機器會自動 skip，不會假綠。
   新增功能若先寫 `xfail(strict=True)` 契約，未實作時 xfail 屬預期，實作完成後
   會 XPASS 並令 suite 變紅 —— 那是提醒要拆標記，不是壞掉。
