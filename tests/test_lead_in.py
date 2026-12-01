@@ -219,6 +219,106 @@ def test_dots_below_when_top_aligned() -> None:
 
 
 # ---------------------------------------------------------------------------
+# ADR-054：長空白後下行句翻去上行（連圓點一齊）
+# ---------------------------------------------------------------------------
+
+def _dual_doc_with_gap() -> dict:
+    """4 句；句 3 前有 20 秒長空白，句 3 原本係下行（index 3）。"""
+    starts, ends = [0, 2000, 4000, 24_000], [1800, 3800, 5800, 25_800]
+    lines = []
+    for i, (s, e) in enumerate(zip(starts, ends)):
+        text = f"第{i}句"
+        lines.append({
+            "start_ms": s, "end_ms": e, "text": text,
+            "break_reason": "punctuation",
+            "words": [{"text": text, "punctuation": "", "estimated": False,
+                       "chars": [{"text": ch, "begin_ms": s + j * 300,
+                                  "end_ms": s + (j + 1) * 300}
+                                 for j, ch in enumerate(text)]}],
+        })
+    return {
+        "schema_version": 3, "source": {},
+        "style": {"play_res_x": 1920, "play_res_y": 1080,
+                  "font_size": 100, "margin_v": 100, "outline_width": 4.0,
+                  "dual_line": True, "lead_in_ms": 3000,
+                  "countdown_dots": True, "dot_min_gap_ms": 5000,
+                  "switch_delay_ms": 1000},
+        "lines": lines,
+    }
+
+
+def test_row_assignment_flips_after_long_gap() -> None:
+    """長空白後原本落下行嘅句翻去上行，往後沿用新相位。"""
+    doc = _dual_doc_with_gap()
+    starts = [ln["start_ms"] for ln in doc["lines"]]
+    ends = [ln["end_ms"] for ln in doc["lines"]]
+    assert main.compute_row_assignment(starts, ends, min_gap_ms=5000) == [0, 1, 0, 0]
+    # 舊契約 / 單行：純 i % 2，句 3 仍喺下行
+    assert main.compute_row_assignment(
+        starts, ends, min_gap_ms=5000, flip_enabled=False) == [0, 1, 0, 1]
+
+
+def test_long_gap_line_and_dots_move_to_upper_row() -> None:
+    r"""歌詞同三點一齊上上行：ASS 兩層 \pos 都要係 up_y（835 / 755）。"""
+    ass = main.render_timings(_dual_doc_with_gap())
+    lyrics, dots = _lyrics(ass), _dots(ass)
+    assert "\\pos(960,980)" in lyrics[1]          # 句 1 仍喺下行
+    assert "\\pos(960,835)" in lyrics[2]          # 句 2 上行
+    assert "\\pos(960,835)" in lyrics[3]          # 句 3 翻咗去上行
+    assert len(dots) == 3
+    assert all("\\pos(960,755)" in d for d in dots)  # 圓點同句 3 一齊上上行
+
+
+def test_same_row_windows_never_overlap_after_flip() -> None:
+    """翻相位後句 2、3 同排，但長空白隔開 → 顯示窗唔可以疊。"""
+    ass = main.render_timings(_dual_doc_with_gap())
+    lyrics = _lyrics(ass)
+    win2, win3 = _times(lyrics[2]), _times(lyrics[3])
+    assert win2[1] <= win3[0]                     # 2.80s ≤ 21.00s
+
+
+def test_dense_lines_never_flip() -> None:
+    """句距短過門檻 → 交替不變（ADR-027 舊契約），圓點亦唔出。"""
+    doc = _dual_doc_with_gap()
+    starts = [ln["start_ms"] for ln in doc["lines"]]
+    ends = [ln["end_ms"] for ln in doc["lines"]]
+    starts[3], ends[3] = 6000, 7800
+    assert main.compute_row_assignment(starts, ends, min_gap_ms=5000) == [0, 1, 0, 1]
+
+
+def test_legacy_lead_in_zero_never_flips() -> None:
+    """lead_in_ms=0 舊行為 byte-identical → 即使有長空白都唔翻相位。"""
+    doc = _dual_doc_with_gap()
+    doc["style"]["lead_in_ms"] = 0
+    ass = main.render_timings(doc)
+    lyrics = _lyrics(ass)
+    assert "\\pos(960,980)" in lyrics[3]          # 句 3 仍喺下行
+    assert _dots(ass) == []
+
+
+def test_preview_row_follows_flip(tk_app) -> None:
+    """預覽端：句 3 嘅歌詞同圓點都要畫喺 up_top，同燒錄一致。"""
+    from ui.widgets import overlay as ov
+
+    class RecordingCanvas:
+        def __init__(self) -> None:
+            self.created: list[tuple[float, float, str]] = []
+
+        def create_text(self, x: float, y: float, *, text: str, **_kw) -> int:
+            self.created.append((x, y, text))
+            return len(self.created)
+
+    doc = _dual_doc_with_gap()
+    canvas = RecordingCanvas()
+    ov.draw_overlay(canvas, 0, 0, 640, 360, doc["lines"], doc["style"],
+                    cursor_ms=23_000)               # 句 3 圓點已亮、未開唱
+    dots = [(x, y) for x, y, text in canvas.created if text == "●"]
+    assert dots
+    # 實測 up_top=246, dot_top=246−6−11=229；下行會係 294−6−11=277
+    assert all(abs(y - 229) <= 2 for _x, y in dots), dots
+
+
+# ---------------------------------------------------------------------------
 # roundtrip
 # ---------------------------------------------------------------------------
 

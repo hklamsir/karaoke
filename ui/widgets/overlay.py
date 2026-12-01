@@ -261,9 +261,13 @@ def draw_overlay(canvas: tk.Canvas, x0: float, y0: float, w: float, h: float,
     starts = [int(ln.get("start_ms", 0)) for ln in lines]
     ends = [int(ln.get("end_ms", 0)) for ln in lines]
     lead_in = int(style.get("lead_in_ms", 3000))
+    # ADR-054：預覽同燒錄共用行分配，長空白後下行句翻去上行
+    rows = main.compute_row_assignment(
+        starts, ends, min_gap_ms=int(style.get("dot_min_gap_ms", 5000) or 0),
+        dual_line=dual, flip_enabled=lead_in > 0)
     windows = main.compute_display_windows(
         starts, ends, lead_in_ms=lead_in, dual_line=dual,
-        delay_ms=int(style.get("switch_delay_ms") or 1000))
+        delay_ms=int(style.get("switch_delay_ms") or 1000), rows=rows)
     dots_on = bool(style.get("countdown_dots", True))
     dot_times = (main.compute_countdown_dots(
         starts, windows, lead_in_ms=lead_in, ends=ends,
@@ -276,10 +280,13 @@ def draw_overlay(canvas: tk.Canvas, x0: float, y0: float, w: float, h: float,
     down_pct = float(style.get("down_offset_pct") or 0)
 
     def row_of(index: int) -> tuple[float, float]:
-        """回傳 ``(center_x, top_y)``；單行固定用 ``single_top``。"""
+        """回傳 ``(center_x, top_y)``；單行固定用 ``single_top``。
+
+        ADR-054：雙行用 ``rows[index]``（長空白後會翻相位），圓點亦跟返同一行。
+        """
         if not dual:
             return mid_x, layout["single_top"]
-        if index % 2 == 0:
+        if rows[index] == 0:
             return mid_x + w * up_pct / 100.0, layout["up_top"]
         return mid_x + w * down_pct / 100.0, layout["down_top"]
 

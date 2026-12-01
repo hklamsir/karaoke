@@ -1695,9 +1695,54 @@ def _karaoke_pieces(line: LyricLine, gap_ms: int, strip_punctuation: bool) -> li
     return pieces
 
 
+def compute_row_assignment(starts: Sequence[int], ends: Sequence[int], *,
+                           min_gap_ms: int = 5000,
+                           dual_line: bool = True,
+                           flip_enabled: bool = True) -> list[int]:
+    """計算每句所屬行（ADR-054）：0 = 上行，1 = 下行。
+
+    雙行預設係索引偶數上行、奇數下行（ADR-027）。**長空白**（上一句結束到
+    本句開唱至少 ``min_gap_ms``）之後，若本句原本會落喺下行，就由本句起
+    翻轉相位，令佢改喺上行；往後句子沿用新相位，保持相鄰兩句唔同排。
+    咁樣每次隔一段長時間再開唱，歌詞（連同倒數圓點）都係由上行進入。
+
+    相位只喺「原本落下行」時先翻 —— 若長空白後嘅句已經喺上行，唔使翻，
+    避免無謂咗對調後續所有句。
+
+    Args:
+        starts: 每句開唱時間（ms）。
+        ends: 每句結束時間（ms，已含句尾 hold）；比 ``starts`` 短或等長都得。
+        min_gap_ms: 長空白門檻（ms）；0 = 任何空白都當長空白。
+        dual_line: 是否雙行；單行一律回傳全 0。
+        flip_enabled: False = 完全唔翻（回復 ADR-027 純 ``i % 2``）。
+            ``lead_in_ms == 0`` 嘅舊行為要 byte-identical，故必須傳 False。
+
+    Returns:
+        與 ``starts`` 等長嘅行號 list（0 = 上行，1 = 下行）。
+    """
+    n = len(starts)
+    if not dual_line or n == 0:
+        return [0] * n
+    if not flip_enabled:
+        return [i % 2 for i in range(n)]
+    rows: list[int] = []
+    phase = 0
+    threshold = max(0, min_gap_ms)
+    for i, start in enumerate(starts):
+        base = i % 2
+        if i > 0:
+            gap = start - ends[i - 1]
+            # 長空白後本句若落下行 → 翻相位令佢上上行；已經喺上行就唔郁
+            if gap >= threshold and (base ^ phase) == 1:
+                phase ^= 1
+        rows.append(base ^ phase)
+    return rows
+
+
 def compute_display_windows(starts: Sequence[int], ends: Sequence[int], *,
                             lead_in_ms: int, dual_line: bool,
-                            delay_ms: int = 1000) -> list[tuple[int, int]]:
+                            delay_ms: int = 1000,
+                            rows: Sequence[int] | None = None) -> list[tuple[int, int]]:
     """計算每句喺畫面上嘅顯示窗口 ``(start_ms, end_ms)`` —— **唯一真源**。
 
     `main.build_karaoke_ass`（燒錄）同 `ui.widgets.overlay`（預覽）都呼叫呢個
@@ -1721,6 +1766,8 @@ def compute_display_windows(starts: Sequence[int], ends: Sequence[int], *,
         lead_in_ms: 提前顯示上限；0 = 舊行為。
         dual_line: 是否雙行交替。
         delay_ms: 換行延遲 / 句尾停留（ms）。
+        rows: :func:`compute_row_assignment` 嘅結果。相位翻轉後「同排」唔再係
+            ``i ± 2``，必須用實際行號搵前後同排句；唔傳就沿用 ``i ± 2``（舊契約）。
 
     Returns:
         與輸入等長的 ``(start_ms, end_ms)`` list，保證 ``end_ms > start_ms``。
@@ -1749,11 +1796,18 @@ def compute_display_windows(starts: Sequence[int], ends: Sequence[int], *,
     for i in range(n):
         start = max(0, starts[i] - lead)
         end = ends[i] + hold
-        prev_same_row = i - 2 if dual_line else i - 1
+        if rows is not None and dual_line:
+            # ADR-054：相位翻轉後同排唔再係 i±2，要按實際行號搵
+            prev_same_row = next((j for j in range(i - 1, -1, -1)
+                                  if rows[j] == rows[i]), -1)
+            next_same_row = next((j for j in range(i + 1, n)
+                                  if rows[j] == rows[i]), n)
+        else:
+            prev_same_row = i - 2 if dual_line else i - 1
+            next_same_row = i + 2 if dual_line else i + 1
         if prev_same_row >= 0:
             # 上一句仲喺畫面（包括句尾停留）→ 本句要等佢清空
             start = max(start, out[prev_same_row][1])
-        next_same_row = i + 2 if dual_line else i + 1
         if next_same_row < n:
             # 句尾停留唔可以拖到下一句已經開唱（會同下一句搶同一行）
             end = min(end, starts[next_same_row])
@@ -1860,8 +1914,13 @@ def build_karaoke_ass(lines: list[LyricLine], style: StyleConfig, gap_ms: int = 
     dual = bool(s.dual_line) and len(lines) > 0
     starts = [ln.start_ms for ln in lines]
     ends = [ln.end_ms for ln in lines]
+    # ADR-054：先計行分配（長空白後下行句翻去上行），顯示窗同圓點共用。
+    # lead_in_ms=0 係 ADR-027 舊行為，必須 byte-identical → 唔翻相位。
+    rows = compute_row_assignment(starts, ends, min_gap_ms=s.dot_min_gap_ms,
+                                  dual_line=dual, flip_enabled=s.lead_in_ms > 0)
     windows = compute_display_windows(starts, ends, lead_in_ms=s.lead_in_ms,
-                                      dual_line=dual, delay_ms=s.switch_delay_ms)
+                                      dual_line=dual, delay_ms=s.switch_delay_ms,
+                                      rows=rows)
     dot_times = (compute_countdown_dots(starts, windows, lead_in_ms=s.lead_in_ms,
                                         ends=ends, min_gap_ms=s.dot_min_gap_ms)
                  if s.countdown_dots else [[] for _ in lines])
@@ -1920,9 +1979,9 @@ def build_karaoke_ass(lines: list[LyricLine], style: StyleConfig, gap_ms: int = 
             row_x, row_y = s.play_res_x // 2, y
             head = ""
         else:
-            # 奇數句（索引 0,2,4…）固定上行、偶數句（1,3,5…）固定下行
-            is_up = i % 2 == 0
-            row_x, row_y = (up_x, up_y) if is_up else (down_x, down_y)
+            # ADR-054：用行分配結果（長空白後會翻相位，唔再純 i % 2）
+            # 0 = 上行、1 = 下行；圓點同歌詞用同一行，所以一齊翻上去。
+            row_x, row_y = ((up_x, up_y) if rows[i] == 0 else (down_x, down_y))
             row_an = an
             head = f"{{\\an{an}\\pos({row_x},{row_y})}}"
 
