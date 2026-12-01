@@ -29,10 +29,11 @@ def _insert_clidoc_tables(markdown: str) -> str:
     """將 ``<!-- CLIDOC:command -->`` 佔位符替換成動態參數表（markdown pipe table）。"""
     out: list[str] = []
     for line in markdown.splitlines():
-        out.append(line)
         stripped = line.strip()
         if stripped.startswith("<!-- CLIDOC:") and stripped.endswith("-->"):
-            command = stripped[len("<!-- CLIDOC:"):-len("-->")]
+            # 標記寫成 ``<!-- CLIDOC:generate -->``（--> 前有空格），取出後必須
+            # strip，否則 command 變成 "generate "，collect() 查不到任何參數。
+            command = stripped[len("<!-- CLIDOC:"):-len("-->")].strip()
             rows = collect().get(command, [])
             out.append("| 旗標 | 預設 | 說明 |")
             out.append("|---|---|---|")
@@ -40,6 +41,8 @@ def _insert_clidoc_tables(markdown: str) -> str:
                 help_text = p.help.replace("|", "／")
                 out.append(f"| `{p.flags}` | {p.default_text()} | {help_text} |")
             out.append("")
+            continue
+        out.append(line)
     return "\n".join(out)
 
 

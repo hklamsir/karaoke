@@ -342,7 +342,7 @@ karaoke-vX.Y.Z/
   run_tests.bat -m "not slow"   快速回歸（約 10 秒）
   ```
 
-  判準是 **exit code 0**。現時 **415 條全綠、0 xfail**（快速回歸，另 11 條標記 `slow` 的整合測試要真實 ffmpeg；repo 全套 426 條）；
+  判準是 **exit code 0**。現時 **421 條全綠、0 xfail**（快速回歸，另 11 條標記 `slow` 的整合測試要真實 ffmpeg；repo 全套 432 條）；
   需要真實 ffmpeg 的整合測試在無 ffmpeg 的機器會自動 skip，不會假綠。
   新增功能若先寫 `xfail(strict=True)` 契約，未實作時 xfail 屬預期，實作完成後
   會 XPASS 並令 suite 變紅 —— 那是提醒要拆標記，不是壞掉。

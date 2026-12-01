@@ -257,6 +257,43 @@ python main.py generate -i "MV.mp4" --font-size 72 --margin-v 160
 實測 180 秒 MV 約需 **11 秒**（辨識本身 4–7 秒，上傳耗時 3 秒至 3 分鐘不等）。
 `-l yue` 內部會重映射為 `language_hints=['zh']`，原因見 ADR-001。
 
+<!-- CLIDOC_TABLE:generate -->
+| 旗標 | 預設 | 說明 |
+|---|---|---|
+| `-v, --verbose` | 關 | 顯示 DEBUG 層級日誌 |
+| `-i, --input` | （必填） | 輸入 MV 影片路徑（mp4/mkv/mov/webm） |
+| `-o, --output-dir` | — | 輸出資料夾（預設為輸入影片所在目錄） |
+| `--api-key` | — | DashScope API Key；預設依序讀取環境變數 DASHSCOPE_API_KEY、.env、settings.json（優先序見 ADR-001） |
+| `--model` | qwen-audio-3.1-asr-flash-filetrans | 語音辨識模型（預設 qwen-audio-3.1-asr-flash-filetrans；不支援 paraformer-v2，因其逐字時間為線性插值，見 ADR-004） |
+| `-l, --language` | — | 語言提示 zh／yue／en（預設 zh）。yue 會被內部重映射為 zh，避免觸發「粵語轉普通話」開關（ADR-001） |
+| `--separate-vocals` | 關 | 先做人聲分離再送辨識（提升辨識率，但需額外安裝 audio-separator；未安裝時會提示而不會中斷） |
+| `--font-name` | Microsoft JhengHei | 字幕字型名稱，需為系統已安裝字型（預設 Microsoft JhengHei，Windows 內建且中文字形完整） |
+| `--font-size` | 48 | 字幕字級，單位 px，以 ASS PlayResY 為基準（預設 48；1080p 建議 60–80，歌詞較長時可降至 40–48） |
+| `--primary-color` | #FFFF00 | 「已唱」高亮色，十六進位 #RRGGBB（預設 #FFFF00 黃）。此色同時用於 UI 色塊與燒錄結果 |
+| `--secondary-color` | #FFFFFF | 「未唱」底色，十六進位 #RRGGBB（預設 #FFFFFF 白）。卡拉OK 效果即由此色漸變到「已唱」色 |
+| `--outline-color` | #000000 | 字幕描邊色，十六進位 #RRGGBB（預設 #000000 黑）。淺色畫面建議改用深色描邊或加陰影以提升可讀性 |
+| `--margin-v` | 0 | 字幕底部垂直留白，單位 px（預設 0 = 依 PlayResY 自動推算，1080p 約 59px）。MV 自帶內嵌字幕時建議調大至 120–200 以避免重疊 |
+| `--alignment` | 2 | 字幕對齊位置（ASS Alignment 編號）：2 = 底部置中、3 = 中下、5 = 中部置中、8 = 頂部置中（預設 2） |
+| `--outline-width` | 0.0 | 描邊粗細，單位 px（預設 0 = 依 PlayResY 自動推算，一般等於字級的 4%%）。畫面雜亂時可加粗至 3–4px |
+| `--shadow` | 0.0 | 字幕陰影偏移，單位 px（預設 0 = 關閉）。ASS 陰影固定向右下 45°，與描邊同樣以 PlayResY 為基準縮放 |
+| `--shadow-color` | #000000 | 陰影色，十六進位 #RRGGBB（預設 #000000 黑）。淺色畫面可用深灰或與描邊同色，避免陰影搶走主字 |
+| `--shadow-opacity` | 50 | 陰影不透明度 0–100（預設 50；100 = 全不透明、0 = 完全透明）。深色 MV 建議調低至 30–40，淺色 MV 可調高至 70 |
+| `--lead-in-ms` | 3000 | 歌詞提前顯示上限，單位 ms（預設 3000）。長間奏期間唔會再提早幾十秒出下一句；0 = 關閉（回到舊行為） |
+| `--countdown-dots, --no-countdown-dots` | 開 | 長空白段進入歌詞前，喺歌詞上方逐點亮起 3 個圓點（預設開啟；--no-countdown-dots 關閉） |
+| `--dot-min-gap-ms` | 5000 | 圓點門檻：上一句結束後至少隔幾多 ms 才出倒數圓點（預設 5000；0 = 只要有一段空白就出） |
+| `--dual-line, --no-dual-line` | 關 | 雙行交替歌詞（奇數句上行、偶數句下行，預設關閉；--no-dual-line 可強制關閉） |
+| `--line-gap-ratio` | 0.0 | 雙行行距倍數（× 字級，1.00–2.50，預設 0 = 1.45）。只在 --dual-line 生效；< 1.00 會令上下行疊字 |
+| `--max-chars` | 18 | 每行字數上限（預設 18），僅作安全網；正常情況下以標點與句界斷行（ADR-013） |
+| `--gap-threshold` | 800 | 斷句停頓門檻，單位 ms（預設 800）：停頓超過此值即視為句界 |
+| `--hold-ms` | 300 | 句尾停留時間，單位 ms（預設 300）：最後一字停留多久才消失，避免句子一閃即逝 |
+| `--min-clause-chars` | 5 | 短句字數門檻（預設 5）：字數不超過此值且時長不足時，才會與相鄰句合併（ADR-013） |
+| `--min-clause-ms` | 2500 | 短句時長門檻，單位 ms（預設 2500）：拖長音的短句仍會獨立成行，以保留強調效果（ADR-013） |
+| `--merge-max-chars` | 16 | 合併後每行字數上限（預設 16）；超出時改用 --max-chars 的切行規則（ADR-013 修訂） |
+| `--keep-punctuation` | 關 | 字幕保留標點（預設移除：行尾刪除、行中轉為空格，見 ADR-013）。若希望歌詞與原曲完全一致可開啟 |
+| `--poll-interval` | 3 | 辨識任務輪詢間隔，單位秒（預設 3）；網絡較慢時可調大 |
+| `--save-raw` | 關 | 額外儲存一份 ASR 原始 JSON（除錯與比對用） |
+<!-- /CLIDOC_TABLE -->
+
 ### 3.3 `render` — 重新產生 `.ass`
 
 校對過時間或文字後執行此命令即可，無須重跑辨識：
@@ -278,6 +315,33 @@ python main.py render MV_timings.json --shift-ms 250
 
 同一份 json 連續渲染兩次，輸出為 **byte-identical**；未加 `--sync-style` 時不會改動輸入檔。
 
+<!-- CLIDOC_TABLE:render -->
+| 旗標 | 預設 | 說明 |
+|---|---|---|
+| `-v, --verbose` | 關 | 顯示 DEBUG 層級日誌 |
+| `timings` | （必填） | *_timings.json 路徑（唯一真源） |
+| `-o, --output` | — | 輸出 .ass 路徑（預設與 timings 同名，副檔名改為 .ass） |
+| `--sync-style` | 關 | 將本次樣式覆寫一併寫回 timings.json（永久生效，而非只本次輸出） |
+| `--keep-punctuation` | 關 | 字幕保留標點（預設移除：行尾刪除、行中轉為空格，見 ADR-013） |
+| `--font-name` | — | 字幕字型名稱（覆寫 timings.json 內的設定） |
+| `--font-size` | — | 字幕字級（px）（覆寫 timings.json 內的設定） |
+| `--primary-color` | — | 「已唱」高亮色，十六進位 #RRGGBB（預設 #FFFF00 黃）。此色同時用於 UI 色塊與燒錄結果（覆寫 timings.json 內的設定） |
+| `--secondary-color` | — | 「未唱」底色，十六進位 #RRGGBB（預設 #FFFFFF 白）。卡拉OK 效果即由此色漸變到「已唱」色（覆寫 timings.json 內的設定） |
+| `--outline-color` | — | 字幕描邊色，十六進位 #RRGGBB（預設 #000000 黑）。淺色畫面建議改用深色描邊或加陰影以提升可讀性（覆寫 timings.json 內的設定） |
+| `--margin-v` | — | 字幕底部垂直留白，單位 px（預設 0 = 依 PlayResY 自動推算，1080p 約 59px）。MV 自帶內嵌字幕時建議調大至 120–200 以避免重疊（覆寫 timings.json 內的設定） |
+| `--shift-ms` | — | 整體時間平移，單位 ms（正值 = 字幕全部延後、負值 = 提早）。用於換了另一版剪輯的 MV（前奏長度唔同）；只影響本次 render（覆寫 timings.json 內的設定） |
+| `--alignment` | — | 字幕對齊位置（ASS Alignment 編號）：2 = 底部置中、3 = 中下、5 = 中部置中、8 = 頂部置中（預設 2）（覆寫 timings.json 內的設定） |
+| `--outline-width` | — | 描邊粗細，單位 px（預設 0 = 依 PlayResY 自動推算，一般等於字級的 4%%）。畫面雜亂時可加粗至 3–4px（覆寫 timings.json 內的設定） |
+| `--shadow` | — | 字幕陰影偏移，單位 px（預設 0 = 關閉）。ASS 陰影固定向右下 45°，與描邊同樣以 PlayResY 為基準縮放（覆寫 timings.json 內的設定） |
+| `--shadow-color` | — | 陰影色，十六進位 #RRGGBB（預設 #000000 黑）。淺色畫面可用深灰或與描邊同色，避免陰影搶走主字（覆寫 timings.json 內的設定） |
+| `--shadow-opacity` | — | 陰影不透明度 0–100（預設 50；100 = 全不透明、0 = 完全透明）。深色 MV 建議調低至 30–40，淺色 MV 可調高至 70（覆寫 timings.json 內的設定） |
+| `--lead-in-ms` | — | 歌詞提前顯示上限，單位 ms（預設 3000）。長間奏期間唔會再提早幾十秒出下一句；0 = 關閉（回到舊行為）（覆寫 timings.json 內的設定） |
+| `--countdown-dots, --no-countdown-dots` | — | 長空白段進入歌詞前，喺歌詞上方逐點亮起 3 個圓點（預設開啟；--no-countdown-dots 關閉）（覆寫 timings.json 內的設定） |
+| `--dot-min-gap-ms` | — | 圓點門檻：上一句結束後至少隔幾多 ms 才出倒數圓點（預設 5000；0 = 只要有一段空白就出）（覆寫 timings.json 內的設定） |
+| `--dual-line, --no-dual-line` | — | 雙行交替歌詞（奇數句上行、偶數句下行，預設關閉；--no-dual-line 可強制關閉）（覆寫 timings.json 內的設定） |
+| `--line-gap-ratio` | — | 雙行行距倍數（× 字級，1.00–2.50，預設 0 = 1.45）。只在 --dual-line 生效；< 1.00 會令上下行疊字（覆寫 timings.json 內的設定） |
+<!-- /CLIDOC_TABLE -->
+
 ### 3.4 `burn` — 燒錄成影片
 
 ```bash
@@ -290,7 +354,20 @@ python main.py burn -i "MV.mp4" -s "MV_karaoke.ass"
 要指定成品解析度（ADR-051）：加 `--out-size 1920x1080`，畫面會按比例縮入框內並補黑邊
 （`scale` + `pad`，不裁切）。不加此參數就沿用來源尺寸。
 
-### 3.5 常用參數
+<!-- CLIDOC_TABLE:burn -->
+| 旗標 | 預設 | 說明 |
+|---|---|---|
+| `-v, --verbose` | 關 | 顯示 DEBUG 層級日誌 |
+| `-i, --input` | （必填） | 原始 MV 影片 |
+| `-s, --subtitle` | （必填） | 要燒錄的 .ass 字幕檔 |
+| `-o, --output` | — | 輸出 mp4 路徑（預設為 <原檔名>_karaoke.mp4） |
+| `--bg-color` | #000000 | 背景純色 #RRGGBB（預設 #000000 黑）；只在 -i 係純音檔時生效 |
+| `--bg-image` | — | 背景圖片路徑（jpg/png）。提供時優先於 --bg-color |
+| `--bg-fit` | cover | 背景圖片填充：cover = 填滿裁切（預設）、contain = 完整顯示加邊 |
+| `--out-size` | — | 指定成品解析度（例如 1920x1080）。畫面按比例縮入框內並補黑邊，唔會裁切；預設沿用來源尺寸（ADR-051） |
+<!-- /CLIDOC_TABLE -->
+
+### 3.5 常用參數速查
 
 | 參數 | 用途 |
 |---|---|
@@ -313,8 +390,11 @@ python main.py burn -i "MV.mp4" -s "MV_karaoke.ass"
 | `--save-raw` | 額外儲存辨識原始 JSON，方便除錯 |
 | `-v` | 輸出 DEBUG 層級日誌（置於子命令前後皆可） |
 
-完整參數表以 `python main.py <命令> -h` 查詢，或見 [`docs/使用說明.md`](docs/使用說明.md) §4
-（該表由 argparse 動態產生，不會與程式碼脫節）。
+上述三節已列出 `generate`／`render`／`burn` 的**全部** flag（連預設值與用途）。
+表格由 `ui/clidoc.py` 讀 `main.build_parser()` 產生；`main.py` 加改 flag 後執行
+`python tools/gen_readme_clidoc.py` 同步即可（CI 會檢查有沒有脫節）。
+亦可即場用 `python main.py <命令> -h` 查詢，或見 [`docs/使用說明.md`](docs/使用說明.md) §4
+（幫助頁的表格是即時動態產生）。
 
 ---
 
@@ -480,7 +560,8 @@ No module named 'tkinter'
 ```
 main.py               CLI 入口與處理管線（generate / render / burn）
 ui/                   圖形介面（app.py 主視窗、pages/ 各頁、theme.py 色票）
-tools/                build_release.py（出包）、version_guard.py（版本護欄）
+tools/                build_release.py（出包）、version_guard.py（版本護欄）、
+                      gen_readme_clidoc.py（同步本頁 CLI 參數表）、bench_preview.py／bench_on_demand.py（量測）
 tests/                pytest 測試（見下）
   fixtures/           sample_v3.json（合成 timings doc）、builder.py（大量資料生成器）、
                       media.py（用 ffmpeg lavfi 即場生成測試片，唔入版控）
@@ -510,7 +591,7 @@ run_tests.bat                 全部（含 3 小時 / 5,000 行的大數據量�
 run_tests.bat -m "not slow"   快速回歸（約 10 秒）
 ```
 
-判準為 **exit code 0**。現時全套 **426 條全綠**、0 xfail（`-m "not slow"` 快速回歸 415 條，另 11 條 slow）—— 審查報告 §9.2 的必補案例
+判準為 **exit code 0**。現時全套 **432 條全綠**、0 xfail（`-m "not slow"` 快速回歸 421 條，另 11 條 slow）—— 審查報告 §9.2 的必補案例
 （取消、靜音偵測、跨磁碟燒錄、原子寫入、UI 防呆、長片記憶體）已全部實作並鎖住。
 
 `xfail(strict=True)` 的約定仍然保留：新增功能時先寫契約測試，未實作會 xfail
